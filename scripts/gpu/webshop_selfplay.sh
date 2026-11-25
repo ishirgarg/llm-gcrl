@@ -1,0 +1,27 @@
+#!/bin/bash
+# Unsupervised goal-reaching RL on WebShop (tools/webshop_selfplay.py). Run on the GPU box, e.g. in tmux:
+#   bash scripts/gpu/webshop_selfplay.sh <run_name> [VAR=value ...]
+# Needs two GPUs: GPUS=a,b puts vLLM rollouts on a and the LoRA trainer on b. Every VAR below can be overridden;
+# GOAL_SOURCE=human trains on WebShop's human training goals instead (the supervised reference).
+set -euo pipefail
+RUN_NAME=$1; shift
+for kv in "$@"; do export "$kv"; done
+source "$(dirname "$0")/env.sh"
+RUN_DIR=$RUN_ROOT/$RUN_NAME
+mkdir -p "$RUN_DIR"
+export CUDA_VISIBLE_DEVICES=${GPUS:-0,1}
+
+python "$REPO/tools/webshop_selfplay.py" \
+  --run-dir "$RUN_DIR" --webshop-dir "$WEBSHOP_DIR" --num-products "${NUM_PRODUCTS:-0}" \
+  --model "${MODEL:-Qwen/Qwen3-1.7B}" --dtype "${DTYPE:-float16}" --trainer-device cuda:1 \
+  --vllm-memory "${VLLM_MEMORY:-0.85}" --seed "${SEED:-0}" --iterations "${ITERATIONS:-100}" \
+  --goal-source "${GOAL_SOURCE:-selfplay}" --explore-episodes "${EXPLORE:-64}" \
+  --goals-per-iteration "${GOALS:-16}" --group-size "${GROUP:-8}" --max-goal-attributes "${MAX_ATTRS:-2}" \
+  --novelty-hint "${NOVELTY_HINT:-1}" --skew-alpha "${ALPHA:--1.0}" --achievability "${ACHIEVABILITY:-1}" \
+  --her "${HER:-1}" --her-max-group-mean "${HER_MAX_MEAN:-0.8}" --imitation-coef "${IMITATION:-0.1}" \
+  --max-turns "${MAX_TURNS:-15}" --max-context "${MAX_CONTEXT:-12288}" --max-action-tokens "${ACTION_TOKENS:-128}" \
+  --max-observation-chars "${OBS_CHARS:-2500}" --temperature "${TEMPERATURE:-1.0}" --lora-rank "${LORA_RANK:-32}" --lora-alpha "${LORA_ALPHA:-64}" \
+  --learning-rate "${LR:-2e-5}" --minibatches "${MINIBATCHES:-4}" --clip-eps "${CLIP:-0.2}" \
+  --dual-clip "${DUAL_CLIP:-3.0}" --max-grad-norm "${GRAD_CLIP:-1.0}" --micro-batch-tokens "${MICRO_TOKENS:-16384}" \
+  --eval-every "${EVAL_EVERY:-5}" --eval-goals "${EVAL_GOALS:-200}" --random-product-goals "${PRODUCT_GOALS:-100}" \
+  2>&1 | tee -a "$RUN_DIR/log.txt"
