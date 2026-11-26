@@ -441,7 +441,7 @@ def _patch_lora_merged_sync():
         pairs.setdefault(tuple(path[:-1]) + (base,), {})["a" if "lora_a" in name else "b"] = (
             value.value if hasattr(value, "value") else value)
     norm = {tuple(str(p) for p in k): k for k in flat}
-    merged = 0
+    merged, delta_sq, lost_sq = 0, 0.0, 0.0
     for base_path, ab in pairs.items():
       key = norm.get(tuple(str(p) for p in base_path))
       if key is None or "a" not in ab or "b" not in ab:
@@ -450,9 +450,14 @@ def _patch_lora_merged_sync():
       r = a.shape[-1]
       delta = (a.reshape(-1, r) @ b.reshape(r, -1)).reshape(w.shape) * scale
       flat[key] = w + delta.astype(w.dtype)
+      # Diagnostic: the part of the update that rounding to w's dtype (bf16) keeps from vLLM.
+      delta32 = delta.astype(jax.numpy.float32)
+      delta_sq += jax.numpy.sum(delta32 ** 2)
+      lost_sq += jax.numpy.sum((flat[key].astype(jax.numpy.float32) - w.astype(jax.numpy.float32) - delta32) ** 2)
       merged += 1
     # dotted string keys: tuple keys mix str/int, which jax cannot sort when walking the dict as a pytree
-    return {".".join(str(p) for p in k): v for k, v in flat.items()}, merged
+    stats = {"update_norm": float(delta_sq) ** 0.5, "lost_fraction": (float(lost_sq) / max(float(delta_sq), 1e-30)) ** 0.5}
+    return {".".join(str(p) for p in k): v for k, v in flat.items()}, merged, stats
 
   def sync_weights_merged(self):
     # Wrap the installed sync_weights (keeps its bookkeeping: step counter, anchor state, gc) and only swap the
@@ -463,10 +468,13 @@ def _patch_lora_merged_sync():
     orig_update = rollout.update_params
 
     def update_with_merged(params, filter_types=None):  # pylint: disable=unused-argument
-      merged_state, n = merged_param_state(self.actor_trainer.model)
+      merged_state, n, stats = merged_param_state(self.actor_trainer.model)
       if not getattr(self, "_lora_merge_logged", False):
         print(f"[tunix_run] LoRA weight sync: merged {n} LoRA layers into base weights (scale {scale})", flush=True)
         self._lora_merge_logged = True
+      # lost_fraction: |merged - (W + delta)| / |delta| over all merged weights (1 = vLLM sees none of the update)
+      print(f"[tunix_run] LoRA sync update_norm={stats['update_norm']:.4g} lost_fraction={stats['lost_fraction']:.4f}",
+            flush=True)
       return orig_update(merged_state, (nnx.Param,))
 
     rollout.update_params = update_with_merged
