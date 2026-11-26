@@ -8,9 +8,11 @@
 # Self-play settings, each also settable per worker as VAR_W<n> (e.g. SP_HER_W3=1) to run different arms or seeds on
 # the hosts of one slice:
 #   SP_SEED=0 SP_ITERATIONS=150 SP_GOAL_SOURCE=selfplay|human SP_EXPLORE=64 SP_GOALS=16 SP_GROUP=8 SP_MAX_ATTRS=2
-#   SP_NOVELTY_HINT=1 SP_ALPHA=0 SP_ACHIEVABILITY=0 SP_HER=0 SP_HER_MAX_MEAN=0.8 SP_IMITATION=0 SP_MAX_TURNS=15
+#   SP_NOVELTY_HINT=1 SP_ALPHA=0 SP_ACHIEVABILITY=0 SP_HER=0 SP_HER_MAX_MEAN=0.8 SP_HER_COEF=0.5 SP_IMITATION=0 SP_MAX_TURNS=15
 #   SP_OBS_CHARS=2500 SP_TEMPERATURE=1.0 SP_MINIBATCHES=4 SP_REFERENCE_MICRO=8 SP_EVAL_EVERY=5 SP_EVAL_GOALS=200
 #   SP_PRODUCT_GOALS=100
+# Training always uses truncated importance sampling (TIS_CAP=2.0, tools/webshop_tunix.py) and WARMUP=5 updates,
+# as the Countdown runs do.
 # Per-host outputs: $LOG_ROOT/<run>/<worker>/ (metrics.jsonl, samples/), WebShop server log webshop-<worker>.log.
 set -euo pipefail
 
@@ -29,6 +31,7 @@ SEED=$(pick SP_SEED 0)
 ITERATIONS=$(pick SP_ITERATIONS 150)
 MINIBATCHES=$(pick SP_MINIBATCHES 4)
 TEMPERATURE=$(pick SP_TEMPERATURE 1.0)
+TIS_CAP=$(pick TIS_CAP 2.0)
 
 LOCAL=/dev/shm/webshop/WebShop
 if [ ! -f "$LOCAL/.staged" ]; then
@@ -63,7 +66,8 @@ export WEBSHOP_ARGS="--run-dir $LOG_ROOT/$RUN_NAME/$WORKER --seed $SEED --iterat
   --goal-source $(pick SP_GOAL_SOURCE selfplay) --explore-episodes $(pick SP_EXPLORE 64)
   --goals-per-iteration $(pick SP_GOALS 16) --group-size $(pick SP_GROUP 8) --max-goal-attributes $(pick SP_MAX_ATTRS 2)
   --novelty-hint $(pick SP_NOVELTY_HINT 1) --skew-alpha $(pick SP_ALPHA 0) --achievability $(pick SP_ACHIEVABILITY 0)
-  --her $(pick SP_HER 0) --her-max-group-mean $(pick SP_HER_MAX_MEAN 0.8) --imitation-coef $(pick SP_IMITATION 0)
+  --her $(pick SP_HER 0) --her-max-group-mean $(pick SP_HER_MAX_MEAN 0.8) --her-coef $(pick SP_HER_COEF 0.5)
+  --imitation-coef $(pick SP_IMITATION 0) --tis-cap $TIS_CAP
   --max-turns $(pick SP_MAX_TURNS 15) --max-context $((MAX_PROMPT + MAX_TOKENS)) --max-action-tokens $MAX_TOKENS
   --max-observation-chars $(pick SP_OBS_CHARS 2500) --temperature $TEMPERATURE
   --minibatches $MINIBATCHES --reference-micro-batch $(pick SP_REFERENCE_MICRO 8) --eval-every $(pick SP_EVAL_EVERY 5) --eval-goals $(pick SP_EVAL_GOALS 200)
@@ -78,5 +82,5 @@ echo "worker=$WORKER webshop args: $WEBSHOP_ARGS"
 DATA_MODULE=webshop_tunix REWARD_FUNCTIONS=$REPO/tools/webshop_reward.py BATCH=1 GROUP=2 LOGPS_MICRO=1 \
   NUM_BATCHES=$(( (ITERATIONS + 1) * MINIBATCHES )) MAX_PROMPT=$MAX_PROMPT MAX_TOKENS=$MAX_TOKENS \
   MODEL=$(pick MODEL Qwen/Qwen3-1.7B) VLLM_MAX_SEQS=$(pick VLLM_MAX_SEQS 256) LOGPS_CHUNK=$(pick LOGPS_CHUNK 1024) \
-  LR=$(pick LR 8e-6) GRAD_CLIP=$(pick GRAD_CLIP 1.0) PACK=1 \
+  LR=$(pick LR 8e-6) GRAD_CLIP=$(pick GRAD_CLIP 1.0) WARMUP=$(pick WARMUP 5) PACK=1 TIS=1 TIS_CAP=$TIS_CAP \
   bash "$REPO/scripts/tunix/train.sh" vllm_config.server_mode=false rollout_config.temperature="$TEMPERATURE" "$@"

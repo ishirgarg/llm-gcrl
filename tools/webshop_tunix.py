@@ -8,8 +8,12 @@ due, exploration, practice, hindsight relabeling, imitation) with Tunix's own vL
 (tools/webshop_remote.py, $WEBSHOP_SOCKET), and trains on its per-turn samples:
   - a policy-gradient sample's advantage is its trajectory's group-normalised reward; an imitation sample's is the
     imitation coefficient (with the ratio at 1 its gradient is coef * the gradient of the log-likelihood);
-  - the PPO reference is the trainer's log-probs before the update (Tunix's anchor policy), which is also the right
-    reference for relabeled samples, whose rollout log-probs were under another instruction;
+  - the PPO reference is the trainer's log-probs before the update (Tunix's anchor policy), and every token's loss is
+    weighted by the truncated importance weight min(exp(anchor - rollout log-prob), --tis-cap) (TIS, as Tunix's GRPO
+    computes it with grpo_config.sampler_is=token), correcting for vLLM sampling from slightly different numbers than
+    the trainer's. A relabeled sample's rollout log-probs are under the original goal, so its weight
+    min(pi(y | new goal) / pi_vllm(y | goal), cap) also corrects for the change of goal (as tools/hindsight.py does).
+    Imitation samples clone the explorer's actions whatever their likelihood: weight 1;
   - the samples are shuffled and returned as one batch, which the packer splits into --minibatches minibatches, one
     optimizer step each (one batch per step keeps Tunix's two-slot data queue from blocking the rollout thread);
   - samples whose prompt exceeds rollout_config.max_prompt_length (hindsight or imitation samples rebuilt under a
@@ -49,10 +53,11 @@ def create_dataset():
     return grain.MapDataset.source([{'prompts': 'webshop self-play step'}] * (parse_args().iterations + 1))
 
 
-def train_example(engine, samples, rng, reference_micro_batch):
+def train_example(engine, samples, rng, reference_micro_batch, tis_cap):
     """Samples as one shuffled batch of left-padded prompts and right-padded completions, with the trainer's reference
-    log-probs. Completions are padded to the rollout cap and prompts to the shortest width that keeps the total a
-    multiple of the flash-attention block, so the reference pass compiles once per width bucket, not once per step."""
+    log-probs and the TIS weights. Completions are padded to the rollout cap and prompts to the shortest width that
+    keeps the total a multiple of the flash-attention block, so the reference pass compiles once per width bucket, not
+    once per step."""
     config = engine.get_rollout_config(rl_cluster.Mode.TRAIN)
     pad, completion_width = engine.rollout.pad_id(), config.max_tokens_to_generate
     fitting = [s for s in samples if s.mask.index(True) <= config.max_prompt_length]
@@ -75,20 +80,34 @@ def train_example(engine, samples, rng, reference_micro_batch):
         jnp.asarray(prompt_ids[rows]), jnp.asarray(completion_ids[rows]), pad_id=pad, eos_id=engine.rollout.eos_id(),
         micro_batch_size=reference_micro_batch))[:len(samples)]
 
-    pairs = [(logps[i, :sum(s.mask)], np.array([lp for lp, m in zip(s.behaviour_logprobs, s.mask) if m]))
-             for i, s in enumerate(samples) if s.behaviour_logprobs is not None and s.imitation_coef == 0]
-    reference = np.concatenate([r for r, _ in pairs]) if pairs else np.zeros(0)
-    behaviour = np.concatenate([b for _, b in pairs]) if pairs else np.zeros(0)
-    finite = np.isfinite(reference) & np.isfinite(behaviour)
+    weights = np.zeros(logps.shape, np.float32)
+    log_ratios = {False: [], True: []}  # by relabeled: anchor minus rollout log-prob, per policy-gradient token
+    for i, (sample, start) in enumerate(zip(samples, starts)):
+        length = len(sample.ids) - start
+        if not np.isfinite(logps[i, :length]).all():
+            raise FloatingPointError('non-finite trainer log-probs')
+        if sample.imitation_coef > 0:
+            weights[i, :length] = 1.0
+            continue
+        behaviour = np.array(sample.behaviour_logprobs[start:])
+        if not np.isfinite(behaviour).all():
+            raise FloatingPointError('non-finite rollout log-probs in a policy-gradient sample')
+        log_ratio = np.clip(logps[i, :length] - behaviour, -20.0, 20.0)  # Tunix's clip
+        weights[i, :length] = np.minimum(np.exp(log_ratio), tis_cap)
+        log_ratios[sample.relabeled].append(log_ratio)
     example = TrainExample(
         prompt_ids=jnp.asarray(prompt_ids), prompt_mask=jnp.asarray(prompt_ids != pad),
         completion_ids=jnp.asarray(completion_ids), completion_mask=jnp.asarray(completion_ids != pad),
         advantages=jnp.asarray(np.array(advantages, np.float32)), ref_per_token_logps=None,
-        old_per_token_logps=jnp.asarray(logps))
-    metrics = {'train/rollout_logprob_gap': float(np.abs(reference - behaviour)[finite].mean()) if finite.any() else 0.0,
-               'train/nonfinite_reference_logprobs': float((~np.isfinite(reference)).mean()) if pairs else 0.0,
-               'train/nonfinite_rollout_logprobs': float((~np.isfinite(behaviour)).mean()) if pairs else 0.0,
-               'train/prompt_width': prompt_width, 'train/dropped_long_samples': dropped}
+        old_per_token_logps=jnp.asarray(logps), sampler_is_weights=jnp.asarray(weights))
+    metrics = {'train/prompt_width': prompt_width, 'train/dropped_long_samples': dropped}
+    for relabeled, name in ((False, 'real'), (True, 'relabeled')):
+        if log_ratios[relabeled]:
+            log_ratio = np.concatenate(log_ratios[relabeled])
+            metrics[f'train/is_weight_{name}'] = float(np.minimum(np.exp(log_ratio), tis_cap).mean())
+            metrics[f'train/is_clipped_{name}'] = float((np.exp(log_ratio) > tis_cap).mean())
+            if not relabeled:  # trainer vs vLLM numerics on the same tokens and instruction
+                metrics['train/rollout_logprob_gap'] = float(np.abs(log_ratio).mean())
     return example, metrics
 
 
@@ -123,7 +142,8 @@ def install():
         example = None
         if samples:
             start = time.time()
-            example, trained = train_example(self.rl_engine, samples, selfplay.rng, args.reference_micro_batch)
+            example, trained = train_example(self.rl_engine, samples, selfplay.rng, args.reference_micro_batch,
+                                             args.tis_cap)
             metrics.update(trained)
             metrics['time/reference_logps'] = time.time() - start
         selfplay.log(metrics)

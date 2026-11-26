@@ -18,7 +18,8 @@ python "$REPO/tools/webshop_selfplay.py" \
   --goal-source "${GOAL_SOURCE:-selfplay}" --explore-episodes "${EXPLORE:-64}" \
   --goals-per-iteration "${GOALS:-16}" --group-size "${GROUP:-8}" --max-goal-attributes "${MAX_ATTRS:-2}" \
   --novelty-hint "${NOVELTY_HINT:-1}" --skew-alpha "${ALPHA:--1.0}" --achievability "${ACHIEVABILITY:-1}" \
-  --her "${HER:-1}" --her-max-group-mean "${HER_MAX_MEAN:-0.8}" --imitation-coef "${IMITATION:-0.1}" \
+  --her "${HER:-1}" --her-max-group-mean "${HER_MAX_MEAN:-0.8}" --her-coef "${HER_COEF:-0.5}" \
+  --imitation-coef "${IMITATION:-0.1}" --tis-cap "${TIS_CAP:-2.0}" \
   --max-turns "${MAX_TURNS:-15}" --max-context "${MAX_CONTEXT:-12288}" --max-action-tokens "${ACTION_TOKENS:-128}" \
   --max-observation-chars "${OBS_CHARS:-2500}" --temperature "${TEMPERATURE:-1.0}" --lora-rank "${LORA_RANK:-32}" --lora-alpha "${LORA_ALPHA:-64}" \
   --learning-rate "${LR:-2e-5}" --minibatches "${MINIBATCHES:-4}" --clip-eps "${CLIP:-0.2}" \

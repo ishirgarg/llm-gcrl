@@ -56,13 +56,16 @@ def add_selfplay_args(parser):
     add('--skew-alpha', type=float, required=True)
     add('--achievability', type=int, required=True)
     add('--her', type=int, required=True)
-    add('--her-max-group-mean', type=float, required=True)
+    add('--her-max-group-mean', type=float, required=True, help='relabel only groups whose mean reward is below this')
+    add('--her-coef', type=float, required=True, help="scale of the relabeled samples' advantages")
     add('--imitation-coef', type=float, required=True, help='0 disables imitation of the explorer (ABC)')
     add('--max-turns', type=int, required=True)
     add('--max-context', type=int, required=True, help='prompt + response tokens per turn')
     add('--max-action-tokens', type=int, required=True)
     add('--max-observation-chars', type=int, required=True)
     add('--temperature', type=float, required=True)
+    add('--tis-cap', type=float, required=True,
+        help='truncation of the per-token importance weight min(pi_trainer / pi_rollout, cap) (TIS)')
     add('--eval-every', type=int, required=True)
     add('--eval-goals', type=int, required=True, help='human dev goals (indices 500+) per evaluation')
     add('--random-product-goals', type=int, required=True,
@@ -145,21 +148,23 @@ class SelfPlay:
         return 0.0 if purchase is None else self.webshop.score(purchase, goal)
 
     def policy_gradient_samples(self, group, goal, rewards, relabeled):
-        """One sample per sampled turn, carrying its trajectory's group-normalised advantage. Groups with no reward
-        variance carry no signal and are dropped.
+        """One sample per sampled turn, carrying its trajectory's group-normalised advantage (times --her-coef if
+        relabeled). Groups with no reward variance carry no signal and are dropped.
 
-        relabeled: the goal is not the one the group was sampled under, so the rollout logprobs are not a valid PPO
-        reference and the trainer uses the current policy's logprobs under the new goal instead.
+        relabeled: the goal is not the one the group was sampled under. The samples keep the rollout logprobs (under
+        the original goal), so the trainer's importance weight min(pi(y | new goal) / pi_rollout(y | goal), cap) also
+        corrects for the change of goal.
         """
         if len(set(rewards)) < 2:
             return []
         mean, std = statistics.mean(rewards), statistics.pstdev(rewards)
+        scale = self.args.her_coef if relabeled else 1.0
         samples = []
         for trajectory, reward in zip(group, rewards):
-            advantage = (reward - mean) / (std + 1e-6)
+            advantage = scale * (reward - mean) / (std + 1e-6)
             for ids, mask, behaviour in self.chat.samples(goal['instruction_text'], trajectory.turns,
                                                           include_forced=False):
-                samples.append(Sample(ids, mask, None if relabeled else behaviour, advantage, 0.0))
+                samples.append(Sample(ids, mask, behaviour, advantage, 0.0, relabeled))
         return samples
 
     def hindsight_goal(self, group):
@@ -169,7 +174,7 @@ class SelfPlay:
         return self.goal_from_purchase(self.rng.choice(purchases)) if purchases else None
 
     def imitation_samples(self, explorer_turns, goal):
-        return [Sample(ids, mask, behaviour, 0.0, self.args.imitation_coef)
+        return [Sample(ids, mask, behaviour, 0.0, self.args.imitation_coef, True)
                 for ids, mask, behaviour in self.chat.samples(goal['instruction_text'], explorer_turns,
                                                               include_forced=True)]
 
@@ -288,7 +293,8 @@ def main():
     # WebShop seed 0 for every run (it draws prices and human goals' price ceilings): one environment for all.
     selfplay = SelfPlay(args, WebShop(args.webshop_dir, args.num_products or None, 0), llm)
     policy = LoraPolicy(args.model, args.trainer_device, args.dtype, args.lora_rank, args.lora_alpha,
-                        args.learning_rate, args.clip_eps, args.dual_clip, args.max_grad_norm, args.micro_batch_tokens)
+                        args.learning_rate, args.clip_eps, args.dual_clip, args.max_grad_norm, args.micro_batch_tokens,
+                        args.tis_cap)
     adapters = os.path.join(args.run_dir, 'adapters')
     for iteration in range(args.iterations + 1):
         metrics = {'iteration': iteration}

@@ -1,9 +1,11 @@
 """LoRA policy trainer (PyTorch) for token sequences with a trainable mask.
 
-Each sample is either a policy-gradient sample (advantage, reference logprobs) trained with a PPO-clip loss, or an
-imitation sample trained with negative log-likelihood. Logits are computed only at the
-trainable positions, so long prompts with short responses stay cheap. The adapter is saved for vLLM to
-load as a LoRA.
+Each sample is either a policy-gradient sample trained with a PPO-clip loss, or an imitation sample trained with
+negative log-likelihood. The PPO ratio is taken against the trainer's logprobs before the update, and each token's
+loss is weighted by the truncated importance weight min(pi_trainer / pi_rollout, tis_cap) (TIS), which corrects for
+vLLM sampling with different numerics (and, for relabeled samples, under another instruction), as Tunix's GRPO does
+with grpo_config.sampler_is=token. Logits are computed only at the trainable positions, so long prompts with short
+responses stay cheap. The adapter is saved for vLLM to load as a LoRA.
 """
 import math
 
@@ -16,7 +18,7 @@ LORA_TARGETS = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 
 
 class LoraPolicy:
     def __init__(self, model_name, device, dtype, lora_rank, lora_alpha, learning_rate, clip_eps, dual_clip,
-                 max_grad_norm, micro_batch_tokens):
+                 max_grad_norm, micro_batch_tokens, tis_cap):
         self.device = torch.device(device)
         self.dtype = getattr(torch, dtype)
         base = AutoModelForCausalLM.from_pretrained(model_name, dtype=self.dtype, attn_implementation='sdpa')
@@ -28,7 +30,7 @@ class LoraPolicy:
         # fp16 needs loss scaling; bf16 does not.
         self.scaler = torch.amp.GradScaler('cuda', enabled=self.dtype == torch.float16)
         self.clip_eps, self.dual_clip, self.max_grad_norm = clip_eps, dual_clip, max_grad_norm
-        self.micro_batch_tokens = micro_batch_tokens
+        self.micro_batch_tokens, self.tis_cap = micro_batch_tokens, tis_cap
 
     def _token_logprobs(self, samples):
         """Logprobs of the masked tokens of each sample (list of 1-D tensors), with gradients."""
@@ -62,26 +64,42 @@ class LoraPolicy:
         return batches
 
     @torch.no_grad()
-    def _references(self, samples):
-        """Per policy-gradient sample, the logprobs its PPO ratio is taken against (None for imitation samples)."""
-        references = [None if s.imitation_coef > 0 or s.behaviour_logprobs is None else
-                      torch.tensor([lp for lp, m in zip(s.behaviour_logprobs, s.mask) if m], device=self.device)
-                      for s in samples]
-        missing = [i for i, s in enumerate(samples) if s.imitation_coef == 0 and s.behaviour_logprobs is None]
+    def _anchors(self, samples):
+        """Per policy-gradient sample: the trainer's logprobs before the update (the PPO ratio's reference) and the TIS
+        weights; (None, None) for imitation samples. Also the importance-weight statistics."""
+        anchors, weights = [None] * len(samples), [None] * len(samples)
+        log_ratios = {False: [], True: []}  # by relabeled
+        policy_gradient = [i for i, s in enumerate(samples) if s.imitation_coef == 0]
         self.model.eval()
-        for indices in self._micro_batches([samples[i] for i in missing]):
-            for i, logprobs in zip(indices, self._token_logprobs([samples[missing[i]] for i in indices])):
-                references[missing[i]] = logprobs
-        return references
+        for indices in self._micro_batches([samples[i] for i in policy_gradient]):
+            for i, logprobs in zip(indices, self._token_logprobs([samples[policy_gradient[i]] for i in indices])):
+                sample = samples[policy_gradient[i]]
+                behaviour = torch.tensor([lp for lp, m in zip(sample.behaviour_logprobs, sample.mask) if m],
+                                         device=self.device)
+                if not (torch.isfinite(behaviour).all() and torch.isfinite(logprobs).all()):
+                    raise FloatingPointError('non-finite logprobs in a policy-gradient sample')
+                log_ratio = (logprobs - behaviour).clamp(-20.0, 20.0)
+                anchors[policy_gradient[i]] = logprobs
+                weights[policy_gradient[i]] = log_ratio.exp().clamp(max=self.tis_cap)
+                log_ratios[sample.relabeled].append(log_ratio)
+        stats = {}
+        for relabeled, name in ((False, 'real'), (True, 'relabeled')):
+            if log_ratios[relabeled]:
+                log_ratio = torch.cat(log_ratios[relabeled])
+                stats[f'is_weight_{name}'] = log_ratio.exp().clamp(max=self.tis_cap).mean().item()
+                stats[f'is_clipped_{name}'] = (log_ratio.exp() > self.tis_cap).float().mean().item()
+                if not relabeled:  # trainer vs vLLM numerics on the same tokens and instruction
+                    stats['rollout_logprob_gap'] = log_ratio.abs().mean().item()
+        return anchors, weights, stats
 
     def update(self, samples, num_minibatches, rng):
         """One pass over the samples in num_minibatches optimizer steps. Loss is a mean over trainable tokens."""
-        references = self._references(samples)
+        anchors, weights, is_stats = self._anchors(samples)
         self.model.train()
         order = list(range(len(samples)))
         rng.shuffle(order)
         stats = dict(pg_loss=0.0, imitation_loss=0.0, clip_fraction=0.0, ratio_mean=0.0, pg_tokens=0,
-                     imitation_tokens=0, grad_norm=0.0, skipped_steps=0, rollout_logprob_gap=0.0, gap_tokens=0)
+                     imitation_tokens=0, grad_norm=0.0, skipped_steps=0)
         steps = 0
         for minibatch_index in range(num_minibatches):
             minibatch = order[minibatch_index::num_minibatches]
@@ -100,17 +118,13 @@ class LoraPolicy:
                         stats['imitation_loss'] -= logprobs.sum().item()
                         stats['imitation_tokens'] += len(logprobs)
                         continue
-                    reference = references[sample_index]
-                    ratio = torch.exp(logprobs - reference)
-                    if minibatch_index == 0 and sample.behaviour_logprobs is not None:
-                        # Before any update: trainer vs rollout-engine numerics.
-                        stats['rollout_logprob_gap'] += (logprobs - reference).abs().sum().item()
-                        stats['gap_tokens'] += len(logprobs)
+                    ratio = torch.exp(logprobs - anchors[sample_index])
                     advantage = sample.advantage
                     objective = torch.minimum(ratio * advantage,
                                               ratio.clamp(1 - self.clip_eps, 1 + self.clip_eps) * advantage)
                     if advantage < 0:
                         objective = torch.maximum(objective, torch.full_like(objective, self.dual_clip * advantage))
+                    objective = objective * weights[sample_index]
                     loss = loss - objective.sum()
                     stats['pg_loss'] -= objective.sum().item()
                     stats['pg_tokens'] += len(logprobs)
@@ -132,8 +146,7 @@ class LoraPolicy:
         return dict(pg_loss=stats['pg_loss'] / pg_tokens, imitation_nll=stats['imitation_loss'] / imitation_tokens,
                     clip_fraction=stats['clip_fraction'] / pg_tokens, ratio_mean=stats['ratio_mean'] / pg_tokens,
                     pg_tokens=stats['pg_tokens'], imitation_tokens=stats['imitation_tokens'],
-                    grad_norm=stats['grad_norm'] / steps, skipped_steps=stats['skipped_steps'],
-                    rollout_logprob_gap=stats['rollout_logprob_gap'] / max(stats['gap_tokens'], 1))
+                    grad_norm=stats['grad_norm'] / steps, skipped_steps=stats['skipped_steps'], **is_stats)
 
     def save(self, path):
         self.model.save_pretrained(path)
