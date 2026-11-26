@@ -26,6 +26,18 @@ class Turn:
 
 
 @dataclass
+class Sample:
+    """A training sample: token ids with a mask over the trained tokens (one turn's response)."""
+    ids: list
+    mask: list
+    # Aligned with ids; the PPO ratio's reference at masked positions. None for samples whose rollout logprobs were
+    # under another instruction (hindsight relabeling): the current policy's logprobs are used instead.
+    behaviour_logprobs: list | None
+    advantage: float  # policy-gradient samples
+    imitation_coef: float  # > 0 marks an imitation sample (advantage unused)
+
+
+@dataclass
 class Trajectory:
     instruction: str
     episode: object

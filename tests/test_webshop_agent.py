@@ -4,6 +4,7 @@
 import os
 import random
 import re
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tools'))
 from agent_rollout import ChatFormat, Trajectory, run_episodes  # noqa: E402
 from webshop_env import WebShop, parse_action  # noqa: E402
+from webshop_remote import RemoteWebShop  # noqa: E402
 
 
 @pytest.fixture(scope='module')
@@ -25,7 +27,7 @@ def test_goal_from_purchase_scores_one(webshop):
     for asin, product in list(webshop.products.items())[:300]:
         options = {name: rng.choice(values) for name, values in product['options'].items() if rng.random() < 0.7}
         purchase = dict(asin=asin, options=options, price=webshop.prices[asin])
-        goal = webshop.goal_from_purchase(purchase, rng.randint(1, 3), rng)
+        goal = webshop.goal_from_purchase(purchase, rng.randint(1, 3), rng.getrandbits(32))
         if goal is None:
             continue
         built += 1
@@ -98,3 +100,31 @@ def test_rebuilt_samples_match_what_the_model_saw(webshop):
     relabeled = chat.samples('buy a hat', trajectory.turns, include_forced=False)
     assert all(r[0][-len(t.response_ids):] == t.response_ids for r, t in zip(relabeled, trajectory.turns))
     assert 'buy a hat' in tokenizer.decode(relabeled[0][0])
+
+
+def test_remote_webshop_matches_local(webshop, tmp_path, monkeypatch):
+    monkeypatch.setenv('WEBSHOP_AUTHKEY', os.urandom(16).hex())
+    socket_path = str(tmp_path / 'webshop.sock')
+    server = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), '..', 'tools', 'webshop_remote.py'),
+                               os.environ['WEBSHOP_DIR'], '1000', '0', socket_path], stdout=subprocess.PIPE, text=True)
+    try:
+        while server.stdout.readline().strip() != 'READY':
+            assert server.poll() is None, 'WebShop server exited before it was ready'
+        remote = RemoteWebShop(socket_path)
+        local_episode, remote_episode = webshop.new_episode(), remote.new_episode()
+        for action in ['search[shirt]', 'click[nonsense]']:
+            assert local_episode.step(action) == remote_episode.step(action)
+            assert local_episode.observation == remote_episode.observation
+            assert local_episode.available_actions() == remote_episode.available_actions()
+        product = next(a for a in remote_episode.available_actions() if re.fullmatch(r'click\[b0\w{8}\]', a))
+        assert remote_episode.step(product) and remote_episode.step('click[buy now]') and remote_episode.done
+        purchase = remote_episode.purchase
+        goal = remote.goal_from_purchase(purchase, 2, 7)
+        assert goal == webshop.goal_from_purchase(purchase, 2, 7)
+        assert goal is None or remote.score(purchase, goal) == 1.0
+        assert remote.random_product_goals(3, 2, 5) == webshop.random_product_goals(3, 2, 5)
+        remote_episode.close()
+        with pytest.raises(RuntimeError, match='KeyError'):
+            remote_episode.close()  # already closed: the server's error reaches the client
+    finally:
+        server.kill()

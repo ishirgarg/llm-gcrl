@@ -2,7 +2,11 @@
 
 One WebShop SimServer (products, search index, human goals) is shared by many browser sessions. Pages are rendered
 as text without WebShop's own instruction line, so the caller decides which instruction (human or self-generated)
-the agent sees. Purchases are scored with WebShop's unmodified reward function.
+the agent sees. Purchases are scored with WebShop's unmodified reward function. Randomness comes in as integer seeds,
+so the same calls work through tools/webshop_remote.py.
+
+WebShop's own dependencies (bs4, thefuzz, pyserini, Java) are imported only by the classes that need them: trainers
+whose env lacks them import this module for parse_action and reach WebShop through tools/webshop_remote.py.
 """
 import gc
 import os
@@ -10,8 +14,6 @@ import random
 import re
 import sys
 import uuid
-
-from bs4 import BeautifulSoup
 
 # Greedy so option values containing ']' (e.g. "[2 pack] black") parse whole, as in WebShop's own parser.
 ACTION_PATTERN = re.compile(r'(search|click)\[(.+)\]')
@@ -57,6 +59,22 @@ class WebShop:
         """Human goals by index in WebShop's fixed shuffle (baseline splits: test 0-500, dev 500-1500, train 1500+)."""
         return [dict(goal, human_index=i) for i, goal in enumerate(self.server.goals[start:stop], start)]
 
+    def num_human_goals(self):
+        return len(self.server.goals)
+
+    def random_product_goals(self, count, max_attributes, seed):
+        """Goals from uniformly random products (with random options), skipping products with no visible attribute."""
+        rng = random.Random(seed)
+        asins, goals = sorted(self.products), []
+        while len(goals) < count:
+            product = self.products[rng.choice(asins)]
+            options = {name: rng.choice(values) for name, values in product['options'].items()}
+            purchase = dict(asin=product['asin'], options=options, price=self.prices[product['asin']])
+            goal = self.goal_from_purchase(purchase, rng.randint(1, max_attributes), rng.getrandbits(32))
+            if goal is not None:
+                goals.append(goal)
+        return goals
+
     def new_episode(self):
         return Episode(self.server)
 
@@ -65,7 +83,7 @@ class WebShop:
         product = self.products[purchase['asin']]
         return self.get_reward(product, goal, price=purchase['price'], options=purchase['options'])
 
-    def goal_from_purchase(self, purchase, num_attributes, rng):
+    def goal_from_purchase(self, purchase, num_attributes, seed):
         """A WebShop-format goal that the purchase satisfies exactly, or None if the product has no visible attribute.
 
         Attributes are restricted to ones whose text appears on the product's pages, so an agent can check them, and
@@ -76,6 +94,7 @@ class WebShop:
         visible = sorted({a for a in product['Attributes'] if a != 'DUMMY_ATTR' and a in page_text})
         if not visible:
             return None
+        rng = random.Random(seed)
         attributes = rng.sample(visible, min(num_attributes, len(visible)))
         # WebShop's fuzzy option match scores 0 on values with no alphanumeric characters, so they cannot be goals.
         options = {name: value for name, value in purchase['options'].items() if self.fuzzy_normalize(value)}
@@ -122,6 +141,7 @@ class Episode:
         self._parse()
 
     def _parse(self):
+        from bs4 import BeautifulSoup
         soup = BeautifulSoup(self.browser.page_source, 'html.parser')
         instruction = soup.find(id='instruction-text')
         if instruction is not None:
@@ -168,7 +188,8 @@ class Episode:
             session = self.server.user_sessions[self.session_id]
             if argument == 'buy now':
                 self.purchase = dict(asin=session['asin'], options=dict(session['options']),
-                                     price=self.server.product_prices[session['asin']])
+                                     price=self.server.product_prices[session['asin']],
+                                     title=self.server.product_item_dict[session['asin']]['Title'])
             self.browser.click(argument, self._text_to_clickable())
         else:
             return False
@@ -177,6 +198,7 @@ class Episode:
 
     def _text_to_clickable(self):
         # The server reads attributes (class, name) of the clicked element, so it needs the real soup tags.
+        from bs4 import BeautifulSoup
         soup = BeautifulSoup(self.browser.page_source, 'html.parser')
         mapping = {b.get_text().strip().lower(): b for b in soup.find_all(class_='btn') + soup.find_all(class_='product-link')}
         mapping.update({o.get('value'): o for o in soup.select('input[type="radio"]')})

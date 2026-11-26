@@ -1,7 +1,7 @@
 #!/bin/bash
 # Unsupervised goal-reaching RL on WebShop (tools/webshop_selfplay.py). Run on the GPU box, e.g. in tmux:
 #   bash scripts/gpu/webshop_selfplay.sh <run_name> [VAR=value ...]
-# Needs two GPUs: GPUS=a,b puts vLLM rollouts on a and the LoRA trainer on b. Every VAR below can be overridden;
+# Needs two GPUs: GPUS=a,b puts vLLM rollouts on a and the LoRA trainer on b (or GPUS=a TRAINER_DEVICE=cuda:0 VLLM_MEMORY=0.4 to share one). Every VAR below can be overridden;
 # GOAL_SOURCE=human trains on WebShop's human training goals instead (the supervised reference).
 set -euo pipefail
 RUN_NAME=$1; shift
@@ -13,7 +13,7 @@ export CUDA_VISIBLE_DEVICES=${GPUS:-0,1}
 
 python "$REPO/tools/webshop_selfplay.py" \
   --run-dir "$RUN_DIR" --webshop-dir "$WEBSHOP_DIR" --num-products "${NUM_PRODUCTS:-0}" \
-  --model "${MODEL:-Qwen/Qwen3-1.7B}" --dtype "${DTYPE:-float16}" --trainer-device cuda:1 \
+  --model "${MODEL:-Qwen/Qwen3-1.7B}" --dtype "${DTYPE:-float16}" --trainer-device "${TRAINER_DEVICE:-cuda:1}" \
   --vllm-memory "${VLLM_MEMORY:-0.85}" --seed "${SEED:-0}" --iterations "${ITERATIONS:-100}" \
   --goal-source "${GOAL_SOURCE:-selfplay}" --explore-episodes "${EXPLORE:-64}" \
   --goals-per-iteration "${GOALS:-16}" --group-size "${GROUP:-8}" --max-goal-attributes "${MAX_ATTRS:-2}" \

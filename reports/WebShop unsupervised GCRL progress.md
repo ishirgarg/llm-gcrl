@@ -125,3 +125,92 @@ To stop a run cleanly, send SIGINT to its Python process (`pkill -INT -f "[w]ebs
    - The `query` field sometimes names the product type oddly: leggings filed under "women's socks & hosiery", or men's running shoes under "women's work & safety footwear". WebShop's type reward uses these fields, so some self-goals are confusing to read.
 4. **Language gap.** Self-goals are templated, while human goals are free-form. Once self-play transfers to random-product goals, which share the template, compare that against human-goal transfer.
 5. **Throughput.** Move this to the TPU stack once `gcloud auth login` is redone, or use two trainer GPUs. The algorithm code is backend-agnostic apart from `tools/lora_policy.py`.
+
+---
+
+# Update, 26 Nov: TPU port and ablation grid
+
+## What happened since
+
+- **The full self-play GPU run collapsed** after about iteration 110. From about iteration 40:
+  - the gradient norm went from 1 to 32;
+  - the clip fraction went from 3% to 26%;
+  - invalid actions reached over 50%;
+  - human-dev success fell from a 26.5% peak to 12.5%.
+
+  **Plain self-play did not collapse.** It reached 32.5–36.5% human-dev success over iterations 125–140, against 21% at the start, without any human task in training. At equal iterations that is roughly on par with GRPO on human training goals, which ended at 40.5% after 200 iterations. All of this is a single seed, with ±6.5-point noise.
+- **Two GPU ablations are running on pallas25** (`abl-imit`, `abl-her`): plain self-play plus imitation 0.1, and plain plus hindsight. Early signs: hindsight has 2–4× the gradient norm and clip fraction of imitation, so it is a collapse suspect too.
+- **The loop runs on the TPUs now**, through the existing Tunix GRPO launcher. There are 16 independent runs, one per v5e host across `ishir-v5e32b` and `ishir-v5e32c`.
+
+## How the TPU port works
+
+It follows the pattern `tools/hindsight.py` uses.
+- `tools/webshop_tunix.py` replaces `GRPOLearner._process_accumulated_batches`. Each Tunix step:
+  - runs one self-play iteration with Tunix's in-process vLLM;
+  - turns the per-turn samples into one `TrainExample`, with reference log-probs from the trainer's anchor policy;
+  - has the packer split that example into `SP_MINIBATCHES` optimizer updates.
+- Everything else is Tunix's existing machinery: model loading, LoRA, merged-weight sync to vLLM, sequence packing, and the clip-higher loss.
+- WebShop runs in its own conda env behind `tools/webshop_remote.py`, a Unix socket server, because the TPU venv lacks Java, pyserini and spaCy.
+- Its data (8.6 GB) lives in `gs://ishir-europe-west4/llm-gcrl/webshop/` and is staged to `/dev/shm` on each host. Local disks on slice `c` are full of model caches.
+- The code is deployed to a separate NFS checkout, `$NFS_ROOT/llm-gcrl-webshop`, so the `tpu-runs` checkout and the queues are untouched.
+- Launch:
+
+  ```bash
+  scripts/tpu.sh all "tmux new -d -s <run> 'bash \$NFS_ROOT/llm-gcrl-webshop/scripts/run_on_worker.sh <run> scripts/tunix/webshop.sh SP_HER_W4=1 ...'"
+  ```
+
+  Per-worker settings go in `SP_*_W<n>`. Stop with `scripts/tpu.sh stop <run>`.
+
+**Verified on TPU:**
+- 4 updates per iteration;
+- vLLM receives the trained weights. The trainer-vs-vLLM log-prob gap is 0.019 nats/token on the base model, then a stable 0.04–0.06 after merged-LoRA syncs; the jump is bf16 rounding of the merged weights, and the gap does not grow.
+- About 100–230 s per iteration at full size.
+
+**Bugs found by review and fixed before the grid:**
+- the hook ran twice per step;
+- `GROUP=1` and an empty reward list were rejected by Tunix;
+- the log-prob micro-batch had to divide the batch;
+- vLLM server mode left no in-process engine;
+- Tunix's `max_steps` counts updates, so runs would have stopped at about 25%;
+- the sampling temperature was not passed to the loss;
+- relabeled samples could exceed the prompt cap; they are now dropped and counted;
+- a possible queue hang on errors;
+- flash attention needs lengths that are multiples of 256;
+- TPU vLLM returns non-finite log-probs for `logprobs=0`;
+- the server's JVM ignores SIGTERM;
+- the environment and eval goals were seeded by the training seed. They are now fixed, so every run sees one environment.
+
+## Learning rate on TPU (found while launching the grid)
+
+At LR 2e-5, the GPU runs' value, the TPU human-goal GRPO reference degenerated within 10 iterations:
+- the thought line collapsed into a copy of the action, e.g. `Thought: click[b07yfrj44j]`;
+- the agent looped on option clicks;
+- purchases fell from 95% to 35%;
+- human-dev success fell from 26% to 13%.
+
+The HER arm with a stricter gate (< 0.5) degenerated the same way: invalid actions reached 90%.
+
+The cause is that qwix (Tunix's LoRA) initialises LoRA A with He-uniform, about 2.45x the scale of PEFT's default. So the same LR moves the weights about 2.45x further than on the GPU. The grid was restarted at **LR 8e-6**, which matches the GPU runs, with 4e-6 as a check.
+
+Plain self-play kept at 2e-5 (run `ws-abl2-b`, w0) confirms the diagnosis. It improved to 23.5% human-dev success by iteration 20, then degenerated the same way by iteration 25: 8% human-dev success, practice score 0.03. That host now runs a third plain seed at 8e-6.
+
+## The ablation grid (150 iterations each; runs `ws-abl3-b`, `ws-abl3-c`)
+
+Every arm is plain self-play (no HER, no imitation, uniform goals, novelty hint on, LR 8e-6) plus the change listed:
+
+| Host | Slice b | Slice c |
+|---|---|---|
+| w0 | plain, seed 2 | imitation 0.1 |
+| w1 | plain, seed 0 | imitation 0.02 |
+| w2 | plain, seed 1 | imitation 0.02, seed 1 |
+| w3 | GRPO on human training goals (reference) | Skew-Fit α=−1 + MEGA achievability |
+| w4 | HER, relabel groups with mean < 0.8 | Skew-Fit α=−1 + achievability, seed 1 |
+| w5 | HER < 0.8, seed 1 | Skew-Fit α=−1 only |
+| w6 | HER < 0.5 (stricter gate) | plain, LR **4e-6** |
+| w7 | GRPO on human goals, LR **4e-6** | full: HER < 0.8 + imitation 0.02 + α=−1 + achievability |
+
+Status: `python3 $NFS_ROOT/logs/ws_brief.py ws-abl3-b ws-abl3-c` on any worker prints one line per host. Per-host metrics and sample transcripts are in `$LOG_ROOT/<run>/w-N/`.
+
+Caveats:
+- **Grid size.** Only plain self-play has three seeds. Single-seed arms are within noise unless differences exceed about 10 points.
+- **TPU vs GPU recipe.** The TPU loss is Tunix's Dr. GRPO clip-higher (ε 0.2/0.28) with a per-sequence token-sum loss. The GPU uses dual-clip PPO with a token mean. The TPU uses bf16 instead of fp16 and a 3072-token turn context instead of 12288. Compare arms within one stack.

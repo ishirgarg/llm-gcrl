@@ -202,6 +202,12 @@ if os.environ.get("HER") == "1":
   import hindsight  # pylint: disable=g-import-not-at-top
   hindsight.install()
 
+if os.environ.get("WEBSHOP_ARGS"):
+  # WebShop self-play (tools/webshop_tunix.py): each step's batch comes from a self-play iteration (multi-turn rollouts
+  # against a WebShop server) instead of from completions of the dataset's prompts.
+  import webshop_tunix  # pylint: disable=g-import-not-at-top
+  webshop_tunix.install()
+
 if os.environ.get("LEN_SCHEDULE"):
   # Profiling several completion caps in one job (the model loads once): LEN_SCHEDULE="4096:2,8192:2" runs 2 RL
   # steps at a 4096-token cap, then 2 at 8192, ... The launcher sets MAX_TOKENS to the largest cap (vLLM

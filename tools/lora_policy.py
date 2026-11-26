@@ -6,24 +6,12 @@ trainable positions, so long prompts with short responses stay cheap. The adapte
 load as a LoRA.
 """
 import math
-from dataclasses import dataclass
 
 import torch
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM
 
 LORA_TARGETS = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj']
-
-
-@dataclass
-class Sample:
-    ids: list
-    mask: list  # trainable positions
-    # Aligned with ids; the PPO ratio's reference at masked positions. None for samples whose rollout logprobs were
-    # under another instruction (hindsight relabeling): the current policy's logprobs are used instead.
-    behaviour_logprobs: list | None
-    advantage: float  # policy-gradient samples
-    imitation_coef: float  # > 0 marks an imitation sample (advantage unused)
 
 
 class LoraPolicy:

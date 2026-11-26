@@ -111,6 +111,8 @@ VL_NORM=$(pick VL_NORM 0); VL_ALPHA=$(pick VL_ALPHA 1)   # 1 (GRPO): length-norm
 export VL_NORM VL_ALPHA
 VLLM_MAX_LEN=$(pick VLLM_MAX_LEN 0)  # >0: vLLM max_model_len (for evaluation longer than training rollouts)
 export VLLM_MAX_LEN
+DATA_MODULE=$(pick DATA_MODULE countdown)   # Tunix data module in tools/ (webshop_tunix: scripts/tunix/webshop.sh)
+REWARD_FUNCTIONS=$(pick REWARD_FUNCTIONS "$REPO/tools/countdown_reward.py")   # comma-separated reward files
 MODEL_NAME=$(echo "${MODEL#*/}" | tr 'A-Z' 'a-z')   # Qwen/Qwen3-4B -> qwen3-4b (Tunix model name)
 # Checkpoints only matter for real training: profiling runs of models above 4B skip them (bucket cost).
 case "$MODEL" in *-0.6B|*-1.7B|*-4B) SAVE_CKPT=${SAVE_CKPT:-1} ;; *) SAVE_CKPT=${SAVE_CKPT:-0} ;; esac
@@ -206,7 +208,7 @@ fi
 TUNIX_ALGO=$ALGO python3 "$REPO/tools/tunix_run.py" \
   "$TUNIX_SRC/tunix/cli/base_config.yaml" \
   override_config_file="$REPO/configs/tunix/${ALGO}.yaml" \
-  "reward_functions=[$REPO/tools/countdown_reward.py]" \
+  "reward_functions=[$REWARD_FUNCTIONS]" \
   model_config.model_name="$MODEL_NAME" \
   model_config.model_id="$MODEL" \
   model_config.model_download_path="$MODEL_DIR" \
@@ -235,7 +237,7 @@ TUNIX_ALGO=$ALGO python3 "$REPO/tools/tunix_run.py" \
   rl_training_config.compute_logps_chunk_size="$LOGPS_CHUNK" \
   model_config.remat_config="$REMAT" \
   vllm_config.kwargs.enable_prefix_caching="$PREFIX_CACHE" \
-  data_module=countdown \
+  data_module="$DATA_MODULE" \
   "${LORA_ARGS[@]}" \
   "${SAMPLING_ARGS[@]}" \
   "${OPT_ARGS[@]}" \
