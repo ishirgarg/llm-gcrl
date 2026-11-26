@@ -11,8 +11,8 @@
 #   SP_NOVELTY_HINT=1 SP_ALPHA=0 SP_ACHIEVABILITY=0 SP_HER=0 SP_HER_MAX_MEAN=0.8 SP_HER_COEF=0.5 SP_IMITATION=0 SP_MAX_TURNS=15
 #   SP_OBS_CHARS=2500 SP_TEMPERATURE=1.0 SP_MINIBATCHES=4 SP_REFERENCE_MICRO=8 SP_EVAL_EVERY=5 SP_EVAL_GOALS=200
 #   SP_PRODUCT_GOALS=100
-# Training always uses truncated importance sampling (TIS_CAP=2.0, tools/webshop_tunix.py) and WARMUP=5 updates,
-# as the Countdown runs do.
+# Training follows the Countdown recipe: full fine-tuning (MODE=full), LR 1e-5 with cosine decay to LR_END=1e-6,
+# WARMUP=5 updates, and truncated importance sampling (TIS_CAP=2.0, tools/webshop_tunix.py), always on.
 # Per-host outputs: $LOG_ROOT/<run>/<worker>/ (metrics.jsonl, samples/), WebShop server log webshop-<worker>.log.
 set -euo pipefail
 
@@ -77,10 +77,11 @@ echo "worker=$WORKER webshop args: $WEBSHOP_ARGS"
 # One placeholder prompt per step paces Tunix's loop (GROUP=2 only because GRPO rejects 1; the hook ignores it).
 # Tunix counts steps in optimizer updates, SP_MINIBATCHES per iteration; the run ends when the placeholders run out.
 # The hook generates through vLLM's in-process engine (not server mode), all episodes of a phase concurrently.
-# LR 8e-6 matches the GPU runs' LoRA at 2e-5: qwix initialises LoRA A with He-uniform, ~2.45x PEFT's default, so the
-# same LR moves the weights ~2.45x further (at 2e-5 the human-goal GRPO reference degenerated within 10 iterations).
+# Full fine-tuning, not LoRA: the merged LoRA weights synced to vLLM are rounded to bf16, which drops most of the
+# update (tools/tunix_run.py logs lost_fraction, 0.75-0.99 for Qwen3-1.7B), so vLLM samples from a stale policy.
 DATA_MODULE=webshop_tunix REWARD_FUNCTIONS=$REPO/tools/webshop_reward.py BATCH=1 GROUP=2 LOGPS_MICRO=1 \
   NUM_BATCHES=$(( (ITERATIONS + 1) * MINIBATCHES )) MAX_PROMPT=$MAX_PROMPT MAX_TOKENS=$MAX_TOKENS \
   MODEL=$(pick MODEL Qwen/Qwen3-1.7B) VLLM_MAX_SEQS=$(pick VLLM_MAX_SEQS 256) LOGPS_CHUNK=$(pick LOGPS_CHUNK 1024) \
-  LR=$(pick LR 8e-6) GRAD_CLIP=$(pick GRAD_CLIP 1.0) WARMUP=$(pick WARMUP 5) PACK=1 TIS=1 TIS_CAP=$TIS_CAP \
+  MODE=$(pick MODE full) LR=$(pick LR 1e-5) LR_END=$(pick LR_END 1e-6) GRAD_CLIP=$(pick GRAD_CLIP 1.0) \
+  WARMUP=$(pick WARMUP 5) PACK=1 TIS=1 TIS_CAP=$TIS_CAP \
   bash "$REPO/scripts/tunix/train.sh" vllm_config.server_mode=false rollout_config.temperature="$TEMPERATURE" "$@"
