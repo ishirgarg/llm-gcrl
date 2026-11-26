@@ -163,7 +163,7 @@ It follows the pattern `tools/hindsight.py` uses.
 
 **Verified on TPU:**
 - 4 updates per iteration;
-- vLLM receives the trained weights. The trainer-vs-vLLM log-prob gap is 0.019 nats/token on the base model, then a stable 0.04–0.06 after merged-LoRA syncs; the jump is bf16 rounding of the merged weights, and the gap does not grow.
+- vLLM receives the trained weights. The trainer-vs-vLLM log-prob gap is 0.019 nats/token on the base model, then a stable 0.04–0.06 after merged-LoRA syncs; the jump is bf16 rounding of the merged weights, and the gap does not grow. *(Corrected the same evening: over longer runs the gap does grow, and the bf16 merge drops most of each LoRA update; see the last update.)*
 - About 100–230 s per iteration at full size.
 
 **Bugs found by review and fixed before the grid:**
@@ -214,3 +214,75 @@ Status: `python3 $NFS_ROOT/logs/ws_brief.py ws-abl3-b ws-abl3-c` on any worker p
 Caveats:
 - **Grid size.** Only plain self-play has three seeds. Single-seed arms are within noise unless differences exceed about 10 points.
 - **TPU vs GPU recipe.** The TPU loss is Tunix's Dr. GRPO clip-higher (ε 0.2/0.28) with a per-sequence token-sum loss. The GPU uses dual-clip PPO with a token mean. The TPU uses bf16 instead of fp16 and a 3072-token turn context instead of 12288. Compare arms within one stack.
+
+# Update, 26 Nov (evening): the grid without TIS collapsed; TIS everywhere
+
+## Result of `ws-abl3`: 14 of 16 arms degenerated (runs without TIS, now treated as invalid)
+
+Human-dev success (%) at iteration 0, the arm's peak, and iteration 150; "collapse" is the first evaluation at or below 5% after the peak. The base model scores 20%.
+
+| Host | Arm | Peak (iteration) | Final | Collapse |
+|---|---|---|---|---|
+| b/w0 | plain, seed 2 | 20 (0) | 0 | 30 |
+| b/w1 | plain, seed 0 | 20 (10) | 0 | 30 |
+| b/w2 | plain, seed 1 | 27 (20) | 0 | 60 |
+| b/w3 | human-goal GRPO reference | 31 (30) | 0 | 70 |
+| b/w4 | HER < 0.8 | 28 (30-70) | 0 | 100 |
+| b/w5 | HER < 0.8, seed 1 | 25 | **24** | none |
+| b/w6 | HER < 0.5 | 20 (10) | 0 | 20 |
+| b/w7 | human-goal reference, LR 4e-6 | 27 (30) | 0 | 70 |
+| c/w0 | imitation 0.1 | 30 (150) | **30** | dipped to 3 at 50, recovered |
+| c/w1 | imitation 0.02 | 25 (30) | 7 | 90 (slow decline) |
+| c/w2 | imitation 0.02, seed 1 | 16 | 0 | 50 |
+| c/w3 | Skew-Fit + MEGA | 25 (20) | 0 | 40 |
+| c/w4 | Skew-Fit + MEGA, seed 1 | 30 (50) | 0 | 70 |
+| c/w5 | Skew-Fit only | 25 (20) | 0 | 80 |
+| c/w6 | plain, LR 4e-6 | 22 (10) | 4 | slow decline |
+| c/w7 | everything combined | 23 (20) | 11 (145) | slow decline |
+
+Even the supervised reference collapsed, at both learning rates, so the arms cannot be compared with one another: the failure is in the training recipe, not in self-play.
+
+The trainer-vs-vLLM log-prob gap on the sampled tokens (nats/token, same instruction) is the clearest signal:
+- it was 0.02 on the base model for every host;
+- in the one fully stable arm (b/w5) it stayed at 0.06-0.08 for all 150 iterations;
+- in collapsing arms it rose before or during the collapse, e.g. b/w7 0.05 → 0.38, b/w3 → 0.42, c/w4 → 0.61, c/w6 → 0.70.
+
+The GPU stack, which did not collapse in its human-goal and plain runs, has a gap of about 0.002.
+
+## Diagnosis and fix
+
+These runs had no truncated importance sampling. The PPO reference was the trainer's own pre-update log-probs, so nothing corrected for vLLM sampling from a different distribution than the trainer believes it is training. Every Countdown run on these slices used `TIS=1 TIS_CAP=2.0`. Once the gap grows, the policy gradient is computed on off-policy samples as if they were on-policy, which can feed the drift further.
+
+Two changes, both following the Countdown recipe:
+1. **TIS on every sample** (`tools/webshop_tunix.py`, and the GPU trainer `tools/lora_policy.py`). Each trained token's loss is multiplied by w = min(π_trainer / π_vLLM, 2), computed exactly as Tunix's GRPO does with `grpo_config.sampler_is=token`. The PPO ratio stays against the trainer's pre-update log-probs.
+   - Hindsight samples keep their rollout log-probs, which were sampled under the original goal. Their weight is therefore min(π(y | relabeled goal) / π_vLLM(y | original goal), 2), the same correction as Countdown's `tools/hindsight.py`. Previously they had no correction at all.
+   - Imitation samples get weight 1.
+   - Relabeled advantages are now scaled by `--her-coef`; Countdown used 0.5.
+2. **Full fine-tuning tested alongside LoRA.** The Countdown runs were all full fine-tuning. With LoRA, the trainer computes W·x + (α/r)·x·A·B, but vLLM receives the merged W + (α/r)·A·B rounded to bf16, which can drop small updates. A new diagnostic in the merged sync (`tools/tunix_run.py`) logs `lost_fraction` = ‖merged − (W + Δ)‖ / ‖Δ‖ at every sync, to measure this directly.
+
+Warmup is now 5 updates (Countdown's), and full fine-tuning arms decay the LR by cosine to a tenth, as Countdown does.
+
+## Calibration with TIS (`ws-tis2-b`, `ws-tis2-c`): no collapse; full fine-tuning at 1e-5 learns fastest
+
+Eight recipes, each run on human goals (slice b, the reference) and plain self-play (slice c). Human-dev success (%) at iteration 0 and about 55-60:
+
+| Recipe | Human goals | Plain self-play (it. ~35) | Trainer-vs-vLLM gap |
+|---|---|---|---|
+| LoRA, LR 8e-6, seed 0 | 20 → 33 (it. 60) | 20 → 22 | 0.04 → 0.07, rising |
+| LoRA, LR 8e-6, seed 1 | 20 → 30-34 | 20 → 22 | 0.03 → 0.05, rising |
+| LoRA, LR 4e-6 | 20 → 30 | 20 → 22 | 0.04 → 0.07, rising |
+| Full, LR 1e-5 → 1e-6 | 18 → **37** | 18 → 22-26 | 0.015, flat |
+| Full, LR 3e-6 → 3e-7 (2 seeds) | 18 → 26-28 | 18 → 24-25 | 0.017, flat |
+| Full, LR 1e-6 → 1e-7 (2 seeds) | 18 → 21-23 | 18 → 18-19 | 0.018, flat |
+
+- **TIS removes the collapse.** No arm degenerated, LoRA included, by iteration 55-62. In `ws-abl3`, 5 of its 6 human-goal and plain runs had collapsed by iteration 70, and the sixth declined to 4%.
+- **The LoRA merge is the source of the drift.** The new diagnostic shows LoRA's merged bf16 sync dropping 99% of the update at the first sync, and still 74-89% after 35-60 iterations (`lost_fraction`). The LoRA gap grows as the update accumulates, while every full fine-tuning arm keeps the base model's gap.
+- **The learning rate matters most for the reference.** Full fine-tuning at 1e-5 (Countdown 0.6B's LR) is the best arm and the only one on track for the GPU reference's ~40%.
+
+**Caveats:**
+- Every full fine-tuning arm scores 18% at iteration 0, and every LoRA arm 20%. The weights are the same, so the 4-goal difference is presumably vLLM numerics with a different memory split.
+- Self-play results at iteration 35 are still within noise.
+
+**Recipe from here on, the launcher default:** full fine-tuning, LR 1e-5 with cosine decay to 1e-6, warmup 5, TIS cap 2.0.
+
+The 1e-5 reference (b/w4) and plain run (c/w4) continue to 150 iterations. So does the LoRA 8e-6 reference (b/w0), as a direct test of TIS without the merge fix. The other 13 hosts run the HER sweep below.
