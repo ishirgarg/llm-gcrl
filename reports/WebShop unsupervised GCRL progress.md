@@ -286,3 +286,50 @@ Eight recipes, each run on human goals (slice b, the reference) and plain self-p
 **Recipe from here on, the launcher default:** full fine-tuning, LR 1e-5 with cosine decay to 1e-6, warmup 5, TIS cap 2.0.
 
 The 1e-5 reference (b/w4) and plain run (c/w4) continue to 150 iterations. So does the LoRA 8e-6 reference (b/w0), as a direct test of TIS without the merge fix. The other 13 hosts run the HER sweep below.
+
+## The HER sweep with TIS (`ws-her-b`, `ws-her-c`, `ws-her2-b`; 150 iterations, full fine-tuning at LR 1e-5)
+
+Every run finished all 150 iterations. None collapsed, and the trainer-vs-vLLM gap stayed at 0.012-0.022 throughout. Numbers are success rates (%), averaged over the last six evaluations (iterations 125-150) to damp single-evaluation noise. The base model scores 18% on human-dev goals and 33% on random-product goals. HER settings are written gate/coefficient: relabel groups whose mean reward is below the gate, scaling their advantages by the coefficient.
+
+| Arm | Seeds | Human-dev | Random-product | Notes |
+|---|---|---|---|---|
+| Human-goal GRPO (supervised reference) | 2 | **37.5, 34.0** | 45.5, 44.5 | at LR 2e-5: 38.5 / 44.8 |
+| Human-goal reference, LoRA 8e-6 + TIS | 1 | 34.5 (peak 42) | 38.7 | the no-TIS twin fell to 0 by iteration 70 |
+| Plain self-play | 3 | 29.8, 29.1, 30.4 | 42.8, 47.8, 43.2 | |
+| HER 0.8/0.5 | 3 | 23.8, 28.2, 26.2 | 41.7, 37.7, 37.8 | 6-9 of 16 groups relabeled per iteration |
+| HER 0.8/1.0 | 1 | 22.5 | 30.2 | |
+| HER 0.8/0.25 | 1 | 27.3 | 41.5 | |
+| HER 0.3/0.5 (fewer groups) | 1 | 29.5 | 36.0 | 3.5 groups per iteration |
+| HER all/0.5 (every group) | 1 | 28.0 | 40.8 | 11.7 groups per iteration |
+| Imitation of the explorer 0.1 | 1 | 30.4 | 44.5 | |
+| Skew-Fit α=−1 + MEGA achievability | 2 | 33.2, 30.5 | 41.8, 40.8 | |
+| Combined (HER 0.8/0.5 + imitation + Skew-Fit/MEGA) | 1 | 31.1 | 40.7 | |
+
+**Findings:**
+
+1. **The TPU reference now matches the GPU.** Human-goal GRPO reaches 34-39% human-dev success; the GPU reached 40.5% at iteration 200.
+2. **Plain self-play learns most of what supervision teaches, without any human goals.**
+   - Human-dev success: 18 → 30% (3 seeds within 1.3 points of each other). That is about 60% of the supervised gain, 18 → 37%.
+   - Random-product goals, i.e. reaching an arbitrary item in the store: 33 → 45%. This equals the supervised reference (45%).
+3. **Hindsight relabeling does not help here, and more of it hurts.**
+   - The HER coefficient gives a monotone trend on human-dev success: 1.0 → 22.5, 0.5 → 26.1 (mean of 3 seeds), 0.25 → 27.3, off → 29.8.
+   - Random-product success drops with HER too (39 vs 45 at coefficient 0.5; 30 at coefficient 1.0).
+   - The gate matters less than the coefficient.
+   - The TIS weights on relabeled tokens average 0.71-0.91, so the correction is active. The relabeled data itself appears to be the problem, not off-policy noise.
+   - A likely mechanism: a relabeled trajectory's search query and clicks were chosen for the original goal and reached the relabeled product by chance. Training on them under the relabeled instruction teaches query formulation that does not match the instruction. This is unverified; the next check is reading relabeled transcripts.
+4. **Skew-Fit + MEGA goal selection may help slightly.**
+   - Human-dev: 31.9 (2 seeds) vs 29.8 (3 seeds). Its two seeds (33.2, 30.5) are the best non-supervised runs.
+   - Random-product is slightly lower: 41.3 vs 44.6.
+   - The difference is within about two standard deviations of the plain seeds. It is the arm worth more seeds.
+5. **Imitation of the explorer (0.1) is neutral**, and combining everything is no better than Skew-Fit + MEGA alone.
+
+**Cross-check on GPU** (pallas25, LoRA + TIS, 200 iterations, still running at the time of writing):
+- Human-goal reference: 38-42% by iteration 110-120.
+- Plain self-play: 31-36% at iteration 65-80.
+- HER 0.8/0.5: 30-34% at iteration 55-67.
+
+So far HER is not ahead of plain self-play on GPU either.
+
+**Caveats:**
+- The single-seed arms are within noise of one another unless they differ by 5 points or more.
+- Every arm used the same base recipe; HER might need its own learning rate or a different relabeling source, e.g. sub-goals reached along the trajectory, as in the "future" strategy.
