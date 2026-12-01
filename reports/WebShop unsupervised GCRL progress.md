@@ -339,3 +339,80 @@ The GPU, a different stack (PyTorch PEFT trainer, vLLM with unmerged LoRA), repr
 **Caveats:**
 - The single-seed arms are within noise of one another unless they differ by 5 points or more.
 - Every arm used the same base recipe; HER might need its own learning rate or a different relabeling source, e.g. sub-goals reached along the trajectory, as in the "future" strategy.
+
+# Update, 1 Dec: independent code review, fixes, and an fp32 LR calibration
+
+Five rounds of independent reviewers covered six areas: environment, rollout and tokens, self-play algorithm, TPU trainer, GPU trainer, and experimental design. Each reviewer saw only the code and a neutral spec. Every finding was checked against the code or run data before being fixed. The last round surfaced only small issues, all fixed.
+
+## Problems found that affected the results above
+
+1. **TPU full fine-tuning trained bf16 weights in place.** Tunix copies the actor in the checkpoint's dtype unless `actor_model_config.load_dtype` is set. Gradients and Adam state were bf16 too, so most per-step updates of size ~LR rounded away.
+   - Now: `scripts/tunix/train.sh` loads full fine-tuning actors (and PPO critics) in fp32, and the vLLM sync casts to bf16.
+   - The extra memory needs `VLLM_HBM=0.25` on a 4-chip host; at 0.40 the train step OOMs.
+2. **`GRAD_CLIP` never clipped.** Tunix's CLI passes only `optax.adamw`'s own arguments, so `max_grad_norm` was dropped.
+   - Now: `tools/tunix_run.py` chains `clip_by_global_norm` when `GRAD_CLIP` is set.
+   - The configs' 0.1 default is now `null`, so runs that don't set `GRAD_CLIP` keep running unclipped as before.
+3. **HER taught "buy something".** In a relabeled group, members that bought nothing scored 0 against a goal built from a purchase. The GPU HER run matches this: by the end its episodes were 4.0 turns vs 6.2 for plain self-play, with lower success.
+   - Now: only buyers are relabeled, and the anchor is never the goal's own product.
+4. **Imitation cloned bad turns.** It copied invalid, cut-off and forced explorer turns.
+   - Now: only valid, complete, sampled turns are cloned.
+   - Demos come only from explorers whose buy turn was sampled.
+   - A goal is imitated at most once per iteration, and only if none of its groups reached it.
+5. **`parse_action` could execute an action mentioned in the thought** (0.1–0.2% of actions in the GPU transcripts).
+   - Now: only a well-formed action after the last line-initial `Action:` runs.
+   - Searches starting with `<` or containing `]` are invalid. This blocks WebShop's hidden `<r>/<a>/<c>/<q>` listings, which crashed on some inputs.
+6. **Advantages were divided by the group std,** which blew tiny partial-credit differences up to full size.
+   - Now: Dr. GRPO (reward minus the group mean), as in the Countdown recipe.
+7. **The supervised reference could train on evaluated products.** WebShop splits human goals by instruction, not by product.
+   - Now: no arm trains on a goal for any evaluated product (dev, test, random-product).
+
+## Other fixes
+
+**Evaluation:**
+- **Final test split.** The run's final evaluation also runs WebShop's untouched test split (500 goals), in the human wording and rewritten in the self-play template. The pair separates phrasing from goal source.
+- **Saved scores and truncation.** Per-goal scores are saved with goal ids, so arms can be compared goal by goal. Truncation is logged for explore, practice and every eval set.
+- **Random-product goals:**
+  - The set no longer depends on unrelated flags.
+  - Products whose options a click cannot select are skipped.
+  - Option values are stripped so they stay clickable.
+  - "Visible" attributes must appear as whole words.
+  - 200 goals instead of 100.
+
+**Training:**
+- **Archive.** MEGA's achievability estimate uses each bin's recent attempts, recorded in rollout order.
+- **Temperature.** Fixed at 1, where vLLM's and the trainer's log-probs agree.
+- **GPU trainer.**
+  - Now uses the TPU's schedule (warmup, then cosine to LR/10); fp16-skipped steps don't advance it.
+  - Runs without an attention mask or KV cache.
+  - Seeds torch.
+  - Its launcher defaults are now plain self-play.
+- **TPU completion masks.** Built from lengths, because Qwen3 can stop on `<|endoftext|>`, which is Tunix's pad id.
+- **vLLM seed.** Taken from the run's seed.
+- **Shared launcher.** Single-host PPO now takes old log-probs from the trainer (it crashed before with TIS), and diagnostics files are per worker.
+
+**Provenance and checks:**
+- `args.json` records a hash of `tools/`, `scripts/` and `configs/`, and TPU runs also save `trainer_settings.txt`.
+- Invalid flags are rejected before anything is written, and a used run name is refused before staging.
+- `tests/test_webshop_agent.py` grew from 5 to 10 tests; all pass on the 1000-product catalogue.
+
+## LR calibration under fp32 (`ws-lr-b`, `ws-lr-c`; 150 iterations)
+
+Human-dev success, mean of the last six evaluations (iterations 125–150); the base model scores 20%.
+
+| LR (→ LR/10) | Human-goal reference (seeds 0, 1) | Plain self-play (seeds 0, 1) |
+|---|---|---|
+| 1e-6 | 33.7 | 25.3 |
+| **2e-6** | 39.3, 36.0 | **33.3, 32.3** |
+| 3e-6 | 40.2, 39.5 | 20.7, 30.2 |
+| 5e-6 | 35.5, 41.5 | 16.7, 35.2 |
+| 1e-5 | 34.5 (swings to 0% mid-run) | 25.2 |
+
+**Reading the table:**
+- **Old default unstable.** The old 1e-5 default, chosen while bf16 discarded most updates, is unstable in fp32.
+- **2e-6 is the new default.** It is the only rate stable for both arms, with about 38% for the reference and about 33% for plain self-play.
+- **Old numbers beaten.** Both beat the old bf16 results (34–38% and 29–30%) and match the GPU's ~40% reference.
+- **Mixed code.** These calibration runs used the code at the time of review round 1, before the later evaluation and HER fixes. The LR conclusion should carry over, but they are not final numbers.
+
+**Consequences:**
+- **Not comparable.** Every result above this update (the HER sweep, imitation and Skew-Fit arms, the references) came from the old code and the bf16, unclipped trainer. They are not comparable with runs from this version, and the HER and imitation conclusions need rerunning, since both components changed.
+- **Countdown.** The fp32 actor and working `GRAD_CLIP` also apply to Countdown full fine-tuning runs launched through `train.sh`. Those runs' LR and `VLLM_HBM` settings were tuned under bf16 and need re-checking. Single-host PPO full fine-tuning of 1.7B no longer fits on 4 chips.
