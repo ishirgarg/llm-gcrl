@@ -17,8 +17,8 @@ LORA_TARGETS = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 
 
 
 class LoraPolicy:
-    def __init__(self, model_name, device, dtype, lora_rank, lora_alpha, learning_rate, clip_eps, dual_clip,
-                 max_grad_norm, micro_batch_tokens, tis_cap):
+    def __init__(self, model_name, device, dtype, lora_rank, lora_alpha, learning_rate, final_learning_rate,
+                 warmup_updates, total_updates, clip_eps, dual_clip, max_grad_norm, micro_batch_tokens, tis_cap):
         self.device = torch.device(device)
         self.dtype = getattr(torch, dtype)
         base = AutoModelForCausalLM.from_pretrained(model_name, dtype=self.dtype, attn_implementation='sdpa')
@@ -27,6 +27,15 @@ class LoraPolicy:
         self.model = get_peft_model(base, config).to(self.device)
         self.trainable = [p for p in self.model.parameters() if p.requires_grad]
         self.optimizer = torch.optim.AdamW(self.trainable, lr=learning_rate, weight_decay=0.0)
+        final_ratio = final_learning_rate / learning_rate
+
+        def lr_factor(update):  # linear warmup, then cosine decay to final_learning_rate (as the TPU launcher)
+            if update < warmup_updates:
+                return (update + 1) / warmup_updates
+            progress = min((update - warmup_updates) / max(total_updates - warmup_updates, 1), 1.0)
+            return final_ratio + (1 - final_ratio) * 0.5 * (1 + math.cos(math.pi * progress))
+
+        self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, lr_factor)
         # fp16 needs loss scaling; bf16 does not.
         self.scaler = torch.amp.GradScaler('cuda', enabled=self.dtype == torch.float16)
         self.clip_eps, self.dual_clip, self.max_grad_norm = clip_eps, dual_clip, max_grad_norm
@@ -37,13 +46,12 @@ class LoraPolicy:
         causal_lm = self.model.get_base_model()
         width = max(len(s.ids) for s in samples)
         ids = torch.zeros(len(samples), width, dtype=torch.long)
-        attention = torch.zeros(len(samples), width, dtype=torch.long)
         for row, sample in enumerate(samples):
             ids[row, :len(sample.ids)] = torch.tensor(sample.ids)
-            attention[row, :len(sample.ids)] = 1
-        ids, attention = ids.to(self.device), attention.to(self.device)
+        ids = ids.to(self.device)
+        # Right padding needs no attention mask: causal attention never lets a real token see the padding after it.
         with torch.autocast('cuda', dtype=self.dtype):
-            hidden = causal_lm.model(input_ids=ids, attention_mask=attention).last_hidden_state
+            hidden = causal_lm.model(input_ids=ids, use_cache=False).last_hidden_state
         rows = torch.tensor([row for row, s in enumerate(samples) for m in s.mask if m], device=self.device)
         positions = torch.tensor([i for s in samples for i, m in enumerate(s.mask) if m], device=self.device)
         # fp32 logits (fp16 loses ~0.03 nats at typical magnitudes), with the head cast once per micro-batch.
@@ -99,7 +107,8 @@ class LoraPolicy:
         order = list(range(len(samples)))
         rng.shuffle(order)
         stats = dict(pg_loss=0.0, imitation_loss=0.0, clip_fraction=0.0, ratio_mean=0.0, pg_tokens=0,
-                     imitation_tokens=0, grad_norm=0.0, skipped_steps=0)
+                     imitation_tokens=0, grad_norm=0.0, skipped_steps=0,
+                     learning_rate=self.scheduler.get_last_lr()[0])  # the next update's, if every step is skipped
         steps = 0
         for minibatch_index in range(num_minibatches):
             minibatch = order[minibatch_index::num_minibatches]
@@ -141,12 +150,16 @@ class LoraPolicy:
             if math.isfinite(grad_norm) or self.scaler.is_enabled():
                 self.scaler.step(self.optimizer)
             self.scaler.update()
+            if math.isfinite(grad_norm):  # the schedule counts applied updates, not ones the fp16 scaler skipped
+                stats['learning_rate'] = self.scheduler.get_last_lr()[0]
+                self.scheduler.step()
         steps = max(steps - stats['skipped_steps'], 1)
         pg_tokens, imitation_tokens = max(stats['pg_tokens'], 1), max(stats['imitation_tokens'], 1)
         return dict(pg_loss=stats['pg_loss'] / pg_tokens, imitation_nll=stats['imitation_loss'] / imitation_tokens,
                     clip_fraction=stats['clip_fraction'] / pg_tokens, ratio_mean=stats['ratio_mean'] / pg_tokens,
                     pg_tokens=stats['pg_tokens'], imitation_tokens=stats['imitation_tokens'],
-                    grad_norm=stats['grad_norm'] / steps, skipped_steps=stats['skipped_steps'], **is_stats)
+                    grad_norm=stats['grad_norm'] / steps, skipped_steps=stats['skipped_steps'],
+                    learning_rate=stats['learning_rate'], **is_stats)
 
     def save(self, path):
         self.model.save_pretrained(path)

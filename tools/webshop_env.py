@@ -16,7 +16,11 @@ import sys
 import uuid
 
 # Greedy so option values containing ']' (e.g. "[2 pack] black") parse whole, as in WebShop's own parser.
-ACTION_PATTERN = re.compile(r'(search|click)\[(.+)\]')
+ACTION_PATTERN = re.compile(r'\b(search|click)\[(.+)\]', re.IGNORECASE)
+ACTION_MARKER = re.compile(r'^\W*action\s*:', re.IGNORECASE | re.MULTILINE)  # 'Action:' starting a line
+# Labels of WebShop's buttons: a click names only a text, and WebShop resolves these before options.
+NAVIGATION_LABELS = {'search', 'back to search', '< prev', 'next >', 'description', 'features', 'reviews',
+                     'attributes', 'buy now'}
 
 
 def import_webshop(webshop_dir, num_products):
@@ -63,14 +67,22 @@ class WebShop:
         return len(self.server.goals)
 
     def random_product_goals(self, count, max_attributes, seed):
-        """Goals from uniformly random products (with random options), skipping products with no visible attribute."""
-        rng = random.Random(seed)
+        """Goals from uniformly random products (with random options), skipping products with no visible attribute.
+        Products and options come from their own RNG, so the products do not depend on max_attributes. Products with
+        an option value that a click cannot select (one shared by two option groups, equal to a button label, or
+        spanning lines) are skipped: such goals can be unreachable."""
+        product_rng, goal_rng = random.Random(seed), random.Random(seed + 1)
         asins, goals = sorted(self.products), []
         while len(goals) < count:
-            product = self.products[rng.choice(asins)]
-            options = {name: rng.choice(values) for name, values in product['options'].items()}
+            product = self.products[product_rng.choice(asins)]
+            values = [value.strip().lower() for group in product['options'].values() for value in group]
+            if len(set(values)) < len(values) or any(v in NAVIGATION_LABELS or len(v.splitlines()) > 1 for v in values):
+                continue
+            options = {name: product_rng.choice(values) for name, values in product['options'].items()}
             purchase = dict(asin=product['asin'], options=options, price=self.prices[product['asin']])
-            goal = self.goal_from_purchase(purchase, rng.randint(1, max_attributes), rng.getrandbits(32))
+            # Two draws per goal whatever max_attributes is, so only the attribute counts depend on it.
+            num_attributes, goal_seed = 1 + goal_rng.getrandbits(32) % max_attributes, goal_rng.getrandbits(32)
+            goal = self.goal_from_purchase(purchase, num_attributes, goal_seed)
             if goal is not None:
                 goals.append(goal)
         return goals
@@ -90,14 +102,19 @@ class WebShop:
         the reward's substring fallback guarantees the purchase itself scores 1.
         """
         product = self.products[purchase['asin']]
-        page_text = ' '.join([product['Title'], ' '.join(product['BulletPoints']), product['Description']]).lower()
-        visible = sorted({a for a in product['Attributes'] if a != 'DUMMY_ATTR' and a in page_text})
+        # Newlines between fields, so an attribute cannot match across two of them.
+        page_text = '\n'.join([product['Title'], *product['BulletPoints'], product['Description']]).lower()
+        visible = sorted({a for a in product['Attributes']
+                          if a != 'DUMMY_ATTR' and re.search(rf'\b{re.escape(a)}\b', page_text)})  # whole words
         if not visible:
             return None
-        rng = random.Random(seed)
-        attributes = rng.sample(visible, min(num_attributes, len(visible)))
-        # WebShop's fuzzy option match scores 0 on values with no alphanumeric characters, so they cannot be goals.
-        options = {name: value for name, value in purchase['options'].items() if self.fuzzy_normalize(value)}
+        # The attributes get their own RNG, so the price ceiling and wording do not depend on num_attributes.
+        attributes = random.Random(seed).sample(visible, min(num_attributes, len(visible)))
+        rng = random.Random(seed + 1)
+        # WebShop's fuzzy option match (thefuzz, ASCII-only) scores 0 on values with no ASCII alphanumeric characters,
+        # so they cannot be goals.
+        options = {name: value for name, value in purchase['options'].items()
+                   if self.fuzzy_normalize(value, force_ascii=True)}
         # The price ceiling is drawn the way WebShop draws it for human goals.
         ceilings = [p for p in self.price_range if p > purchase['price']][:4]
         price_upper = max(rng.sample(ceilings, 2)) if len(ceilings) >= 2 else 1000000
@@ -107,21 +124,39 @@ class WebShop:
             # A list of option values, as in human goals: WebShop scores dict-valued options as (name, value) tuples.
             goal_options=list(options.values()), price_upper=price_upper,
         )
-        goal['instruction_text'] = instruction_from_goal(goal, options, rng)
+        option_phrases = [f'{name}: {value.strip()}' for name, value in options.items()]  # as the page shows it
+        goal['instruction_text'] = instruction_from_goal(goal, option_phrases, rng)
         return goal
+
+    def templated_human_goals(self, start, stop, seed):
+        """Human goals with their instruction rewritten by the self-play template (same constraints, same scoring), so
+        policies trained on templated and on human instructions can be compared in one phrasing. Human goals list
+        option values without names; a value is phrased 'name: value' when exactly one of the product's options has
+        it, as self-play goals are."""
+        rng, goals = random.Random(seed), []
+        for goal in self.human_goals(start, stop):
+            product_options = self.products[goal['asin']]['options']
+            phrases = []
+            for value in goal['goal_options']:
+                names = [name for name, values in product_options.items() if value.lower() in map(str.lower, values)]
+                phrases.append(f'{names[0]}: {value}' if len(names) == 1 else value)
+            goals.append(dict(goal, instruction_text=instruction_from_goal(goal, phrases, rng)))
+        return goals
 
 
 OPENERS = ['i am looking for', 'i need', 'i want to buy', 'find me', "i'm searching for", 'i would like']
 
 
-def instruction_from_goal(goal, options, rng):
+def instruction_from_goal(goal, option_phrases, rng):
     """Templated instruction naming the product type by its search query, never by the product title.
 
-    options: the goal's option values keyed by option name (e.g. {'size': 'large'}).
+    option_phrases: how each of the goal's options is stated (e.g. 'size: large').
     """
-    text = f"{rng.choice(OPENERS)} {goal['query']} that is {' and '.join(goal['attributes'])}"
-    if options:
-        text += ' with ' + ', and '.join(f'{name}: {value}' for name, value in options.items())
+    text = f"{rng.choice(OPENERS)} {goal['query']}"
+    if goal['attributes']:
+        text += f" that is {' and '.join(goal['attributes'])}"
+    if option_phrases:
+        text += ' with ' + ', and '.join(option_phrases)
     if goal['price_upper'] < 1000000:
         text += f", and price lower than {goal['price_upper']:.2f} dollars"
     return text
@@ -149,7 +184,8 @@ class Episode:
         self.has_search_bar = soup.find(id='search_input') is not None
         # Page content (products, options) before navigation buttons: small models favour the first listed action.
         clickables = [a.get_text().strip().lower() for a in soup.find_all(class_='product-link')]
-        clickables += [o.get('value') for o in soup.select('input[type="radio"]')]
+        # Stripped like the agent's argument in step(): WebShop renders 'S/' as the value 's | '.
+        clickables += [o.get('value').strip() for o in soup.select('input[type="radio"]')]
         clickables += [b.get_text().strip().lower() for b in soup.find_all(class_='btn')]
         self.clickables = [c for c in dict.fromkeys(clickables) if c and c != 'search']
         self.observation = self._render(soup)
@@ -181,8 +217,12 @@ class Episode:
         match = ACTION_PATTERN.fullmatch(action.strip())
         if match is None:
             return False
-        kind, argument = match.group(1), match.group(2).strip().lower()
-        if kind == 'search' and self.has_search_bar and argument:
+        kind, argument = match.group(1).lower(), match.group(2).strip().lower()
+        # A real search never starts with '<' (WebShop's hidden listings <r>, <a>, <c>, <q>, which crash on some
+        # inputs, or the copied placeholder '<your query>') or holds ']' ('search[a] then click[b]' parses, greedily,
+        # as one garbled query).
+        searchable = argument and not argument.startswith('<') and ']' not in argument
+        if kind == 'search' and self.has_search_bar and searchable:
             self.browser.search(argument)
         elif kind == 'click' and argument in self.clickables:
             session = self.server.user_sessions[self.session_id]
@@ -201,7 +241,7 @@ class Episode:
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(self.browser.page_source, 'html.parser')
         mapping = {b.get_text().strip().lower(): b for b in soup.find_all(class_='btn') + soup.find_all(class_='product-link')}
-        mapping.update({o.get('value'): o for o in soup.select('input[type="radio"]')})
+        mapping.update({o.get('value').strip(): o for o in soup.select('input[type="radio"]')})
         return mapping
 
     @property
@@ -213,9 +253,9 @@ class Episode:
 
 
 def parse_action(text):
-    """The first line of a model response holding a well-formed action, as that action; None if there is none."""
-    for line in text.splitlines():
-        match = ACTION_PATTERN.search(line)
-        if match is not None:
-            return match.group(0)
-    return None
+    """The well-formed action on the line after a response's last 'Action:' marker, the format the system prompt asks
+    for; None if there is none. Actions mentioned anywhere else (e.g. in the thought) are never taken."""
+    markers = list(ACTION_MARKER.finditer(text))
+    rest = text[markers[-1].end():].strip() if markers else ''
+    match = ACTION_PATTERN.search(rest.splitlines()[0]) if rest else None
+    return None if match is None else match.group(0)

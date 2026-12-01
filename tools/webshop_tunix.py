@@ -6,8 +6,9 @@ sync to vLLM, sequence packing and the clipped policy loss. Only the source of e
 instead of generating completions for the dataset's prompts, a step runs one self-play iteration (evaluation when
 due, exploration, practice, hindsight relabeling, imitation) with Tunix's own vLLM engine against the WebShop server
 (tools/webshop_remote.py, $WEBSHOP_SOCKET), and trains on its per-turn samples:
-  - a policy-gradient sample's advantage is its trajectory's group-normalised reward; an imitation sample's is the
-    imitation coefficient (with the ratio at 1 its gradient is coef * the gradient of the log-likelihood);
+  - a policy-gradient sample's advantage is its trajectory's reward minus its group's mean; an imitation sample's is the
+    imitation coefficient (with the ratio at 1 its gradient is coef * the gradient of the log-likelihood; in later
+    minibatches the PPO clip stops it once a token's ratio passes 1 + epsilon_high, unlike the GPU trainer's NLL);
   - the PPO reference is the trainer's log-probs before the update (Tunix's anchor policy), and every token's loss is
     weighted by the truncated importance weight min(exp(anchor - rollout log-prob), --tis-cap) (TIS, as Tunix's GRPO
     computes it with grpo_config.sampler_is=token), correcting for vLLM sampling from slightly different numbers than
@@ -74,6 +75,9 @@ def train_example(engine, samples, rng, reference_micro_batch, tis_cap):
         completions.append(completion + [pad] * (completion_width - len(completion)))
         advantages.append(sample.imitation_coef if sample.imitation_coef > 0 else sample.advantage)
     prompt_ids, completion_ids = np.array(prompts, np.int32), np.array(completions, np.int32)
+    # From lengths, not `!= pad`: a response may end on the pad token (<|endoftext|> also stops Qwen3).
+    lengths = np.array([len(s.ids) - start for s, start in zip(samples, starts)])
+    completion_mask = np.arange(completion_width)[None, :] < lengths[:, None]
     # Pad the row count to whole micro-batches (repeating row 0) so the log-prob pass keeps one compiled shape.
     rows = np.arange(-(-len(samples) // reference_micro_batch) * reference_micro_batch) % len(samples)
     logps = np.asarray(engine.get_actor_per_token_logps(
@@ -97,7 +101,7 @@ def train_example(engine, samples, rng, reference_micro_batch, tis_cap):
         log_ratios[sample.relabeled].append(log_ratio)
     example = TrainExample(
         prompt_ids=jnp.asarray(prompt_ids), prompt_mask=jnp.asarray(prompt_ids != pad),
-        completion_ids=jnp.asarray(completion_ids), completion_mask=jnp.asarray(completion_ids != pad),
+        completion_ids=jnp.asarray(completion_ids), completion_mask=jnp.asarray(completion_mask),
         advantages=jnp.asarray(np.array(advantages, np.float32)), ref_per_token_logps=None,
         old_per_token_logps=jnp.asarray(logps), sampler_is_weights=jnp.asarray(weights))
     metrics = {'train/prompt_width': prompt_width, 'train/dropped_long_samples': dropped}
@@ -133,7 +137,7 @@ def install():
         state['last_step'] = time.time()
         state['iteration'] += 1
         if iteration % args.eval_every == 0 or iteration == args.iterations:
-            metrics.update(selfplay.evaluate(iteration))
+            metrics.update(selfplay.evaluate(iteration, final=iteration == args.iterations))
         if iteration == args.iterations:
             selfplay.log(metrics)
             return []

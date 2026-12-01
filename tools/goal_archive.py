@@ -4,30 +4,30 @@ Goals are grouped into discrete bins (a caller-supplied key, e.g. the product ty
 goal with weight q(bin)^alpha, alpha in [-1, 0], where q is the bin's share of achieved goals, so a bin holding N
 goals is drawn with weight N^(1 + alpha): alpha = 0 is uniform over goals, alpha = -1 uniform over bins. MEGA's achievability filter becomes a weight
 4 p (1 - p) on the solver's estimated success rate p in the bin, so bins that are mastered or currently
-impossible are practised less.
+impossible are practised less. p is estimated from the bin's most recent attempts only: the solver keeps improving.
 """
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 
 
 class GoalArchive:
-    def __init__(self, alpha, achievability):
+    def __init__(self, alpha, achievability, achievability_window):
         self.alpha = alpha
         self.achievability = achievability  # weight bins by 4 p (1 - p) of the solver's success rate
         self.goals = defaultdict(list)
-        self.successes = defaultdict(float)
-        self.attempts = defaultdict(int)
+        self.outcomes = defaultdict(lambda: deque(maxlen=achievability_window))  # 1 per success, 0 per failure
 
     def add(self, key, goal):
         self.goals[key].append(goal)
 
-    def record(self, key, successes, attempts):
-        self.successes[key] += successes
-        self.attempts[key] += attempts
+    def record(self, key, outcomes):
+        """Practice outcomes of one group in rollout order (True = success)."""
+        self.outcomes[key].extend(outcomes)
 
     def success_rate(self, key):
-        """Posterior mean of the solver's success rate under a uniform Beta(1, 1) prior."""
-        return (1 + self.successes[key]) / (2 + self.attempts[key])
+        """Posterior mean of the solver's recent success rate under a uniform Beta(1, 1) prior."""
+        outcomes = self.outcomes[key]
+        return (1 + sum(outcomes)) / (2 + len(outcomes))
 
     def bin_weights(self):
         weights = {}

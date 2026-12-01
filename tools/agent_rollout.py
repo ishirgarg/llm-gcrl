@@ -30,8 +30,8 @@ class Sample:
     """A training sample: token ids with a mask over the trained tokens (one turn's response)."""
     ids: list
     mask: list
-    # Aligned with ids: the rollout engine's logprobs of the response tokens (NaN where none, e.g. a forced turn),
-    # the denominator of the truncated importance weight.
+    # Aligned with ids (NaN over the prompt): the rollout engine's logprobs of the response tokens, the denominator
+    # of the truncated importance weight.
     behaviour_logprobs: list
     advantage: float  # policy-gradient samples
     imitation_coef: float  # > 0 marks an imitation sample (advantage unused)
@@ -69,20 +69,19 @@ class ChatFormat:
     def forced_response(self, action):
         return self.tokenizer.encode(action, add_special_tokens=False) + [self.end_id]
 
-    def samples(self, instruction, turns, include_forced):
-        """Per turn: token ids (prompt + response), a mask over the response and behaviour logprobs (NaN where none).
+    def samples(self, instruction, turns, only_valid):
+        """Per sampled turn: token ids (prompt + response), a mask over the response and behaviour logprobs.
 
-        Forced turns are included only if include_forced (imitation; a policy gradient must not train on actions the
-        policy did not sample).
+        Forced turns are never included: the policy did not sample them. only_valid (imitation) also leaves out turns
+        whose action was invalid or missing and responses cut off before their end token, which must not be cloned.
         """
         samples = []
         for i, turn in enumerate(turns):
-            if turn.forced and not include_forced:
+            if turn.forced or (only_valid and not (turn.valid and turn.response_ids[-1] == self.end_id)):
                 continue
             prompt = self.prompt(instruction, turns[:i], turn.observation, turn.actions)
-            behaviour = turn.behaviour_logprobs or [float('nan')] * len(turn.response_ids)
             samples.append((prompt + turn.response_ids, [False] * len(prompt) + [True] * len(turn.response_ids),
-                            [float('nan')] * len(prompt) + behaviour))
+                            [float('nan')] * len(prompt) + turn.behaviour_logprobs))
         return samples
 
 
