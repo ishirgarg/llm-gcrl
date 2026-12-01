@@ -323,12 +323,18 @@ Every run finished all 150 iterations. None collapsed, and the trainer-vs-vLLM g
    - The difference is within about two standard deviations of the plain seeds. It is the arm worth more seeds.
 5. **Imitation of the explorer (0.1) is neutral**, and combining everything is no better than Skew-Fit + MEGA alone.
 
-**Cross-check on GPU** (pallas25, LoRA + TIS, 200 iterations, still running at the time of writing):
-- Human-goal reference: 38-42% by iteration 110-120.
-- Plain self-play: 31-36% at iteration 65-80.
-- HER 0.8/0.5: 30-34% at iteration 55-67.
+**Cross-check on GPU** (pallas25, LoRA + TIS, 200 iterations; mean of the last 7 evaluations, iterations 170-200):
 
-So far HER is not ahead of plain self-play on GPU either.
+| Arm | Human-dev | Random-product | Peak human-dev |
+|---|---|---|---|
+| Human-goal reference | 40.6 | 45.7 | 43.5 (iteration 195) |
+| Plain self-play | 33.0 | 50.7 | 37.5 (iteration 125) |
+| HER 0.8/0.5 | 29.3 | 39.9 | 38.0 (iteration 90), then declined |
+
+The GPU, a different stack (PyTorch PEFT trainer, vLLM with unmerged LoRA), reproduces all three TPU findings:
+- the reference reaches ~40%;
+- plain self-play gets most of the supervised gain on human goals and beats it on random-product goals;
+- HER ends below plain self-play on both.
 
 **Caveats:**
 - The single-seed arms are within noise of one another unless they differ by 5 points or more.
