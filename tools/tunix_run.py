@@ -14,6 +14,11 @@ import jax
 if os.environ.get("SINGLE_HOST") != "1":
   jax.distributed.initialize()
 
+
+def _per_host(name):
+  """Diagnostics file name: one per worker in single-host mode, where every host is an independent process 0."""
+  return f"{name}-{os.environ['WORKER']}.jsonl" if os.environ.get("SINGLE_HOST") == "1" else f"{name}.jsonl"
+
 from absl import app  # pylint: disable=g-import-not-at-top
 from tpu_utils import prevent_cross_region  # pylint: disable=g-import-not-at-top
 import tunix_eff  # pylint: disable=g-import-not-at-top
@@ -62,18 +67,18 @@ if os.environ.get("TUNIX_ALGO", "grpo") == "ppo":
         for i in range(0, n, _critic_micro)], axis=0)
 
   _rl_cluster_v.RLEngine.get_values = _get_values_micro
-  if os.environ.get("SINGLE_HOST") != "1":
-    # PPO takes old-policy logps from the rollout engine; with per-host vLLM replicas (tunix_multihost_vllm)
-    # that returns an empty array. Compute them with the trainer's actor instead (as verl does); with one
-    # on-policy update per batch they equal the current policy's logps. Patched before tunix_eff wraps it.
-    from tunix.rl import rl_cluster as _rl_cluster  # pylint: disable=g-import-not-at-top
+  # PPO takes old-policy logps from the rollout engine, which returns an empty array with per-host vLLM replicas
+  # (tunix_multihost_vllm) or without return_logprobs, fails on ragged rows on one host, and is not the trainer's
+  # own (TIS needs those). Compute them with the trainer's actor instead (as verl does); with one on-policy update
+  # per batch they equal the current policy's logps. Patched before tunix_eff wraps it.
+  from tunix.rl import rl_cluster as _rl_cluster  # pylint: disable=g-import-not-at-top
 
-    def _old_logps_from_actor(self, prompt_tokens, completion_tokens, micro_batch_size=None):
-      return self.get_actor_per_token_logps(
-          prompt_tokens, completion_tokens, pad_id=self.rollout.pad_id(), eos_id=self.rollout.eos_id(),
-          micro_batch_size=micro_batch_size)
+  def _old_logps_from_actor(self, prompt_tokens, completion_tokens, micro_batch_size=None):
+    return self.get_actor_per_token_logps(
+        prompt_tokens, completion_tokens, pad_id=self.rollout.pad_id(), eos_id=self.rollout.eos_id(),
+        micro_batch_size=micro_batch_size)
 
-    _rl_cluster.RLEngine.get_old_per_token_logps = _old_logps_from_actor
+  _rl_cluster.RLEngine.get_old_per_token_logps = _old_logps_from_actor
 
   if os.environ.get("ONPOLICY_OLD_LOGPS", "1") == "1":
     # With one policy update per rollout batch (num_iterations 1, mini_batch = batch) every micro-step's loss
@@ -213,7 +218,7 @@ if os.environ.get("LEN_SCHEDULE"):
   # steps at a 4096-token cap, then 2 at 8192, ... The launcher sets MAX_TOKENS to the largest cap (vLLM
   # max_model_len) and NUM_BATCHES to the total. Learners read the rollout config every step, so changing its
   # max_tokens_to_generate changes both the generation cap and the training padding (one recompile per cap).
-  # Each step's cap goes to $LOG_ROOT/$RUN_NAME/lengths.jsonl (process 0), aligned with eff.jsonl steps.
+  # Each step's cap goes to $LOG_ROOT/$RUN_NAME/lengths[-<worker>].jsonl (process 0), aligned with eff steps.
   import json as _json_len  # pylint: disable=g-import-not-at-top
   from tunix.rl import rl_cluster as _rc_len  # pylint: disable=g-import-not-at-top
   _len_steps = []
@@ -228,7 +233,7 @@ if os.environ.get("LEN_SCHEDULE"):
     self.get_rollout_config(_rc_len.Mode.TRAIN).max_tokens_to_generate = cap
     self._len_step = i + 1  # pylint: disable=protected-access
     if jax.process_index() == 0 and os.environ.get("LOG_ROOT") and os.environ.get("RUN_NAME"):
-      with open(os.path.join(os.environ["LOG_ROOT"], os.environ["RUN_NAME"], "lengths.jsonl"), "a") as f:
+      with open(os.path.join(os.environ["LOG_ROOT"], os.environ["RUN_NAME"], _per_host("lengths")), "a") as f:
         f.write(_json_len.dumps({"step": i, "max_tokens": cap}) + "\n")
     print(f"[tunix_run] step {i}: completion cap {cap}", flush=True)
     return _orig_generate_len(self, *args, **kwargs)
@@ -251,12 +256,42 @@ if int(os.environ.get("VLLM_MAX_LEN") or 0) > 0:
 
   _brp.BasePipeline.create_rollout_config = _create_rollout_config
 
+# Tunix's CLI builds each optimizer as optax.<opt_type>(**kwargs) and drops max_grad_norm, so GRAD_CLIP (and the
+# configs' max_grad_norm) never clipped. Chain clip_by_global_norm in front of the optimizer, inside
+# inject_hyperparams so the learning rate stays logged.
+import functools as _ft_clip  # pylint: disable=g-import-not-at-top
+import optax as _optax_clip  # pylint: disable=g-import-not-at-top
+from tunix.cli import config as _cli_config  # pylint: disable=g-import-not-at-top
+_orig_create_optimizer = _cli_config.HyperParameters.create_optimizer
+
+
+def _create_optimizer_clipped(self, *optimizer_keys):
+  optimizer_config = self._get_nested_config(optimizer_keys)  # pylint: disable=protected-access
+  max_norm = optimizer_config.get("max_grad_norm")
+  if max_norm is None:
+    return _orig_create_optimizer(self, *optimizer_keys)
+  opt_type = optimizer_config["opt_type"].lower()
+  base = getattr(_optax_clip, opt_type)
+
+  @_ft_clip.wraps(base)  # keeps base's signature, which Tunix inspects for the optimizer's arguments
+  def clipped(*args, **kwargs):
+    return _optax_clip.chain(_optax_clip.clip_by_global_norm(float(max_norm)), base(*args, **kwargs))
+
+  setattr(_optax_clip, opt_type, clipped)
+  try:
+    return _orig_create_optimizer(self, *optimizer_keys)
+  finally:
+    setattr(_optax_clip, opt_type, base)
+
+
+_cli_config.HyperParameters.create_optimizer = _create_optimizer_clipped
+
 if os.environ.get("TIS") == "1":
   # Rollout-vs-trainer mismatch: vLLM samples with its own kernels / bf16 merged weights, so pi_vllm != pi_trainer
   # on the same tokens. Truncated importance sampling re-weights each token's policy-gradient term by
   # w = min(pi_trainer / pi_vllm, TIS_CAP) (detached). GRPO uses Tunix's built-in version (grpo_config.sampler_is
   # "token", set by the launcher); for PPO the per-token GAE advantages are scaled by w, which equals scaling the
-  # clipped per-token loss for w >= 0. Mismatch statistics go to $LOG_ROOT/$RUN_NAME/mismatch.jsonl (process 0).
+  # clipped per-token loss for w >= 0. Mismatch statistics go to $LOG_ROOT/$RUN_NAME/mismatch[-<worker>].jsonl.
   import json as _json  # pylint: disable=g-import-not-at-top
   import numpy as _np  # pylint: disable=g-import-not-at-top
   from jax.experimental import multihost_utils as _mhu  # pylint: disable=g-import-not-at-top
@@ -265,7 +300,7 @@ if os.environ.get("TIS") == "1":
 
   def _mismatch_log(rec):
     if jax.process_index() == 0 and os.environ.get("LOG_ROOT") and os.environ.get("RUN_NAME"):
-      with open(os.path.join(os.environ["LOG_ROOT"], os.environ["RUN_NAME"], "mismatch.jsonl"), "a") as f:
+      with open(os.path.join(os.environ["LOG_ROOT"], os.environ["RUN_NAME"], _per_host("mismatch")), "a") as f:
         f.write(_json.dumps(rec) + "\n")
 
   _orig_buffer_metrics = _rc_tis.RLEngine.buffer_metrics

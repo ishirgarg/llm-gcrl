@@ -141,7 +141,7 @@ echo "worker=$WORKER pack=$PACK algo=$ALGO host_mode=$HOST_MODE mode=$MODE model
 if [ "$HOST_MODE" = single ]; then rm -f "$LOG_ROOT/$RUN_NAME/eff-$WORKER.jsonl"
 elif [ "$WORKER_ID" = 0 ]; then rm -f "$LOG_ROOT/$RUN_NAME/eff.jsonl"; fi
 
-LORA_ARGS=()
+MODE_ARGS=()
 SAMPLING=$SAMPLING_KWARGS
 if [ "$FORCE_FULL" = 1 ]; then SAMPLING="${SAMPLING:+$SAMPLING, }'min_tokens': $MAX_TOKENS"; fi
 case "$MODEL" in  # base models end their chat turn with <|im_end|>, which is not their EOS token
@@ -152,11 +152,16 @@ if [ -n "$SAMPLING" ]; then SAMPLING_ARGS=("rollout_config.rollout_vllm_sampling
 if [ "$MODE" = lora ]; then
   export LORA_RANK=32 LORA_ALPHA=64.0   # tools/tunix_run.py merges LoRA into the weights synced to vLLM with alpha/rank
   LORA_MODULES='.*q_proj|.*k_proj|.*v_proj|.*o_proj|.*gate_proj|.*up_proj|.*down_proj'
-  LORA_ARGS=("actor_model_config.lora_config={'rank': $LORA_RANK, 'alpha': $LORA_ALPHA, 'module_path': '$LORA_MODULES'}")
+  MODE_ARGS=("actor_model_config.lora_config={'rank': $LORA_RANK, 'alpha': $LORA_ALPHA, 'module_path': '$LORA_MODULES'}")
   # PPO critic: same backbone + value head, its own LoRA adapter (full fine-tuning when MODE=full)
   if [ "$ALGO" = ppo ]; then
-    LORA_ARGS+=("critic_model_config.lora_config={'rank': $LORA_RANK, 'alpha': $LORA_ALPHA, 'module_path': '$LORA_MODULES'}")
+    MODE_ARGS+=("critic_model_config.lora_config={'rank': $LORA_RANK, 'alpha': $LORA_ALPHA, 'module_path': '$LORA_MODULES'}")
   fi
+else
+  # Full fine-tuning keeps weights, gradients and Adam state in fp32: Tunix otherwise trains the bf16 checkpoint
+  # weights in place, and an update of ~LR rounds away on most of them. The vLLM sync casts back to bf16.
+  MODE_ARGS=(actor_model_config.load_dtype=float32)
+  if [ "$ALGO" = ppo ]; then MODE_ARGS+=(critic_model_config.load_dtype=float32); fi
 fi
 OPT_ARGS=()
 DECAY_STEPS=$(( NUM_BATCHES > WARMUP ? NUM_BATCHES : WARMUP + 1 ))   # optax needs decay_steps > warmup_steps
@@ -169,7 +174,7 @@ if [ -n "$CRITIC_LR" ]; then
   OPT_ARGS+=(rl_training_config.critic_optimizer_config.peak_value="$CRITIC_LR" rl_training_config.critic_optimizer_config.end_value="$CRITIC_LR"
              rl_training_config.critic_optimizer_config.warmup_steps="$WARMUP" rl_training_config.critic_optimizer_config.decay_steps="$DECAY_STEPS")
 fi
-GRAD_CLIP=$(pick GRAD_CLIP "")       # max_grad_norm override for actor (and PPO critic); configs default to 0.1
+GRAD_CLIP=$(pick GRAD_CLIP "")       # max_grad_norm for actor (and PPO critic); unset = no clipping
 if [ -n "$GRAD_CLIP" ]; then
   OPT_ARGS+=(rl_training_config.actor_optimizer_config.max_grad_norm="$GRAD_CLIP")
   if [ "$ALGO" = ppo ]; then OPT_ARGS+=(rl_training_config.critic_optimizer_config.max_grad_norm="$GRAD_CLIP"); fi
@@ -238,7 +243,7 @@ TUNIX_ALGO=$ALGO python3 "$REPO/tools/tunix_run.py" \
   model_config.remat_config="$REMAT" \
   vllm_config.kwargs.enable_prefix_caching="$PREFIX_CACHE" \
   data_module="$DATA_MODULE" \
-  "${LORA_ARGS[@]}" \
+  "${MODE_ARGS[@]}" \
   "${SAMPLING_ARGS[@]}" \
   "${OPT_ARGS[@]}" \
   "$@"
