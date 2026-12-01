@@ -51,7 +51,7 @@ def code_sha1():
     for directory in ('tools', 'scripts', 'configs'):
         for root, _, names in sorted(os.walk(os.path.join(repo, directory))):
             for name in sorted(names):
-                if name.endswith(('.py', '.sh', '.yaml')):
+                if name.endswith(('.py', '.sh', '.yaml')) and not name.startswith('.'):  # not macOS ._ files
                     with open(os.path.join(root, name), 'rb') as f:
                         digest.update(os.path.relpath(os.path.join(root, name), repo).encode() + f.read())
     return digest.hexdigest()
