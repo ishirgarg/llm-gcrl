@@ -161,6 +161,15 @@ class SelfPlay:
         return run_episodes(self.llm, sampling, self.lora_request, self.chat, trajectories, parse_action,
                             self.args.max_turns, self.args.max_context, force_final_action)
 
+    def cap_hits(self, prefix, trajectories):
+        """How often each cap bound: episodes stopped because a prompt would not fit the context, episodes that used
+        every sampled turn, and responses cut off at the token limit before their end token."""
+        sampled = [turn for t in trajectories for turn in t.turns if not turn.forced]
+        return {f'{prefix}truncated': statistics.mean(t.truncated for t in trajectories),
+                f'{prefix}turn_limit': statistics.mean(sum(not turn.forced for turn in t.turns) >= self.args.max_turns
+                                                       for t in trajectories),
+                f'{prefix}response_cut': statistics.mean(turn.response_ids[-1] != self.chat.end_id for turn in sampled)}
+
     def explorer_instruction(self):
         if not self.args.novelty_hint or not self.archive.goals:
             return EXPLORER_INSTRUCTION
@@ -246,7 +255,7 @@ class SelfPlay:
                             f'eval/{name}_success': statistics.mean(s == 1.0 for s in scores),
                             f'eval/{name}_purchase_rate': statistics.mean(t.episode.purchase is not None
                                                                           for t in trajectories),
-                            f'eval/{name}_truncated': statistics.mean(t.truncated for t in trajectories)})
+                            **self.cap_hits(f'eval/{name}_', trajectories)})
         metrics['time/eval'] = time.time() - start
         return metrics
 
@@ -288,7 +297,7 @@ class SelfPlay:
                             'explore/forced_purchase_rate': statistics.mean(any(x.forced for x in t.turns)
                                                                             for t in explorers),
                             'explore/goal_rate': statistics.mean(g is not None for g in goals),
-                            'explore/truncated': statistics.mean(t.truncated for t in explorers),
+                            **self.cap_hits('explore/', explorers),
                             'explore/distinct_bins': len({g['query'] for g in goals if g is not None}),
                             'explore/heldout_product_goals': sum(g is not None and g['asin'] in self.heldout_asins
                                                                  for g in goals),
@@ -341,7 +350,7 @@ class SelfPlay:
                         'practice/purchase_rate': statistics.mean(t.episode.purchase is not None for t in attempts),
                         'practice/invalid_action_rate': statistics.mean(not turn.valid for turn in turns),
                         'practice/turns': statistics.mean(len(t.turns) for t in attempts),
-                        'practice/truncated': statistics.mean(t.truncated for t in attempts),
+                        **self.cap_hits('practice/', attempts),
                         'learn/samples': len(samples), 'learn/her_groups': relabeled, 'learn/imitation': len(imitated),
                         'learn/her_reward': statistics.mean(her_rewards) if her_rewards else 0.0})
         return samples, metrics

@@ -23,8 +23,8 @@ python "$REPO/tools/webshop_selfplay.py" \
   --achievability-window "${ACHIEVABILITY_WINDOW:-32}" \
   --her "${HER:-0}" --her-max-group-mean "${HER_MAX_MEAN:-0.8}" --her-coef "${HER_COEF:-0.5}" \
   --imitation-coef "${IMITATION:-0}" --tis-cap "${TIS_CAP:-2.0}" \
-  --max-turns "${MAX_TURNS:-15}" --max-context "${MAX_CONTEXT:-12288}" --max-action-tokens "${ACTION_TOKENS:-128}" \
-  --max-observation-chars "${OBS_CHARS:-2500}" --lora-rank "${LORA_RANK:-32}" --lora-alpha "${LORA_ALPHA:-64}" \
+  --max-turns "${MAX_TURNS:-30}" --max-context "${MAX_CONTEXT:-16384}" --max-action-tokens "${ACTION_TOKENS:-256}" \
+  --max-observation-chars "${OBS_CHARS:-20000}" --lora-rank "${LORA_RANK:-32}" --lora-alpha "${LORA_ALPHA:-64}" \
   --learning-rate "${LR:-2e-5}" --final-learning-rate "${LR_END:-2e-6}" --warmup-updates "${WARMUP:-5}" \
   --minibatches "${MINIBATCHES:-4}" --clip-eps "${CLIP:-0.2}" \
   --dual-clip "${DUAL_CLIP:-3.0}" --max-grad-norm "${GRAD_CLIP:-1.0}" --micro-batch-tokens "${MICRO_TOKENS:-16384}" \
