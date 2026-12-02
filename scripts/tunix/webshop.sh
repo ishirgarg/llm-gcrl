@@ -9,7 +9,7 @@
 # the hosts of one slice:
 #   SP_SEED=0 SP_ITERATIONS=150 SP_GOAL_SOURCE=selfplay|human SP_EXPLORE=64 SP_GOALS=16 SP_GROUP=8 SP_MAX_ATTRS=2
 #   SP_NOVELTY_HINT=1 SP_ALPHA=0 SP_ACHIEVABILITY=0 SP_ACHIEVABILITY_WINDOW=32 SP_HER=0 SP_HER_MAX_MEAN=0.8
-#   SP_HER_COEF=0.5 SP_IMITATION=0 SP_MAX_TURNS=30 SP_OBS_CHARS=20000 SP_MINIBATCHES=4 SP_REFERENCE_MICRO=4
+#   SP_HER_COEF=0.5 SP_IMITATION=0 SP_MAX_TURNS=20 SP_OBS_CHARS=20000 SP_MINIBATCHES=4 SP_REFERENCE_MICRO=4
 #   SP_EVAL_EVERY=5 SP_EVAL_GOALS=200 SP_TEST_GOALS=500 SP_PRODUCT_GOALS=200
 # Training: full fine-tuning in fp32 (MODE=full), LR 2e-6 with cosine decay to LR_END=LR/10, WARMUP=5 updates, and
 # truncated importance sampling (TIS_CAP=2.0, tools/webshop_tunix.py), always on. LR 2e-6 is the one rate stable for
@@ -29,7 +29,8 @@ if [ -e "$LOG_ROOT/$RUN_NAME/$WORKER/samples" ]; then echo "$RUN_NAME/$WORKER al
 # One turn's prompt (instruction, previous actions, page, available actions) and response (a thought and an action).
 # Their sum must be a multiple of the trainer's flash-attention block (256): it is the padded sequence length.
 # Caps chosen not to bind (cap_hits metrics report them): at 20000 page characters and 30 turns the longest prompt
-# measured is ~3.7k tokens; responses are ~50 tokens (1% reached the old 128).
+# measured is ~3.7k tokens; responses are ~50 tokens (1% reached the old 128). The turn limit is part of the task:
+# 20, as in AgentBench's WebShop task (ReAct uses 15 steps, WebShop's own baselines 100).
 MAX_PROMPT=$(pick MAX_PROMPT 5888)
 MAX_TOKENS=$(pick MAX_TOKENS 256)
 if [ $(( (MAX_PROMPT + MAX_TOKENS) % 256 )) -ne 0 ]; then echo "MAX_PROMPT + MAX_TOKENS must divide by 256" >&2; exit 1; fi
@@ -74,7 +75,7 @@ export WEBSHOP_ARGS="--run-dir $LOG_ROOT/$RUN_NAME/$WORKER --seed $SEED --iterat
   --achievability-window $(pick SP_ACHIEVABILITY_WINDOW 32)
   --her $(pick SP_HER 0) --her-max-group-mean $(pick SP_HER_MAX_MEAN 0.8) --her-coef $(pick SP_HER_COEF 0.5)
   --imitation-coef $(pick SP_IMITATION 0) --tis-cap $TIS_CAP
-  --max-turns $(pick SP_MAX_TURNS 30) --max-context $((MAX_PROMPT + MAX_TOKENS)) --max-action-tokens $MAX_TOKENS
+  --max-turns $(pick SP_MAX_TURNS 20) --max-context $((MAX_PROMPT + MAX_TOKENS)) --max-action-tokens $MAX_TOKENS
   --max-observation-chars $(pick SP_OBS_CHARS 20000)
   --minibatches $MINIBATCHES --reference-micro-batch $(pick SP_REFERENCE_MICRO 4) --eval-every $(pick SP_EVAL_EVERY 5)
   --eval-goals $(pick SP_EVAL_GOALS 200)
