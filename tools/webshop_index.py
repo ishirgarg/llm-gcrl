@@ -1,7 +1,7 @@
 """Write WebShop's search documents for a catalogue (same contents as WebShop's convert_product_file_format.py).
 
 Usage: python tools/webshop_index.py <webshop_dir> <num_products: 1000 or 0 for the full catalogue> <out.jsonl>
-then index with pyserini (scripts/gpu/webshop_setup.sh).
+then index with pyserini (scripts/webshop_data.sh).
 """
 import json
 import sys

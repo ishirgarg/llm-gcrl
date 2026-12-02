@@ -1,191 +1,196 @@
-"""Tests for the WebShop wrapper and multi-turn token bookkeeping. Run on the GPU box (needs WebShop data and the
-1000-product index, CPU only):  WEBSHOP_DIR=... python -m pytest tests/test_webshop_agent.py
+"""Tests for the WebShop agent on Tunix (tools/webshop_tunix.py). Run in the TPU venv (Tunix, the Qwen3 tokenizer):
+  JAX_PLATFORMS=cpu python -m pytest tests/test_webshop_agent.py
 """
+import asyncio
+import json
 import os
-import random
-import re
-import subprocess
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
+from transformers import AutoTokenizer
+from tunix.generate.tokenizer_adapter import TokenizerAdapter
+from tunix.rl.agentic.trajectory.trajectory_collect_engine import TrajectoryCollectEngine
+from tunix.rl.rollout.base_rollout import RolloutOutput
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tools'))
-from agent_rollout import ChatFormat, Trajectory, run_episodes  # noqa: E402
-from webshop_env import WebShop, parse_action  # noqa: E402
-from webshop_remote import RemoteWebShop  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))
+from webshop_tunix import (ARGUMENT, BUY_ACTION, IMITATED, SAMPLED, SYSTEM_PROMPT, TOOLS, Episode,  # noqa: E402
+                           QwenChatParser, SelfPlayLearner, WebShopAgent, WebShopEnv, system_prompt)
 
 
 @pytest.fixture(scope='module')
-def webshop():
-    return WebShop(os.environ['WEBSHOP_DIR'], 1000, seed=0)
+def tokenizer():
+    return TokenizerAdapter(AutoTokenizer.from_pretrained('Qwen/Qwen3-1.7B'))
 
 
-def test_goal_from_purchase_scores_one(webshop):
-    rng = random.Random(0)
-    built = 0
-    for asin, product in list(webshop.products.items())[:300]:
-        options = {name: rng.choice(values) for name, values in product['options'].items() if rng.random() < 0.7}
-        purchase = dict(asin=asin, options=options, price=webshop.prices[asin])
-        goal = webshop.goal_from_purchase(purchase, rng.randint(1, 3), rng.getrandbits(32))
-        if goal is None:
-            continue
-        built += 1
-        assert webshop.score(purchase, goal) == 1.0, goal
-        assert product['Title'].lower() not in goal['instruction_text']
-    assert built > 100
+def call(name, argument):
+    return f'<tool_call>\n{json.dumps({"name": name, "arguments": {ARGUMENT[name]: argument}})}\n</tool_call>'
 
 
-def test_scripted_purchase_and_invalid_actions(webshop):
-    episode = webshop.new_episode()
-    page = episode.observation
-    assert not episode.step('click[buy now]') and not episode.step('nonsense') and episode.observation == page
-    assert episode.step('search[shirt]')
-    product = next(a for a in episode.available_actions() if re.fullmatch(r'click\[b0\w{8}\]', a))
-    assert episode.step(product)
-    assert 'click[buy now]' in episode.available_actions()
-    option = next((a for a in episode.available_actions()
-                   if a[6:-1] in sum(webshop.products[product[6:-1].upper()]['options'].values(), [])), None)
-    if option is not None:
-        assert episode.step(option) and '(selected)' in episode.observation
-    assert episode.step('click[buy now]') and episode.done
-    assert episode.purchase['asin'] == product[6:-1].upper()
-    assert (option is None) == (episode.purchase['options'] == {})
-    episode.close()
+def response(thought, answer):
+    return f'<think>\n{thought}\n</think>\n\n{answer}'
 
 
-def test_random_product_goals_vary_only_attribute_counts(webshop):
-    for one, two in zip(webshop.random_product_goals(20, 1, 5), webshop.random_product_goals(20, 2, 5)):
-        assert (one['asin'], one['goal_options'], one['price_upper']) == (two['asin'], two['goal_options'],
-                                                                          two['price_upper'])
-        assert one['attributes'][0] in two['attributes']
-        assert one['instruction_text'].replace(' and '.join(one['attributes']), '') == \
-            two['instruction_text'].replace(' and '.join(two['attributes']), '')
+class FakeSession:
+    """A store with one product: search 'red shoes', open b0001, pick 'large', buy."""
+
+    def __init__(self):
+        self.observation, self.actions, self.purchase = 'start page', ['search[<your query>]'], None
+
+    def available_actions(self):
+        return self.actions
+
+    def step(self, action):
+        if action == 'search[red shoes]' and self.actions[0].startswith('search['):
+            self.observation, self.actions = 'results', ['click[b0001]', 'click[back to search]']
+        elif action in self.actions and action != BUY_ACTION:
+            self.observation, self.actions = 'item page', ['click[large]', BUY_ACTION]
+        elif action == BUY_ACTION and action in self.actions:
+            self.purchase = {'asin': 'b0001'}
+        else:
+            return False
+        return True
+
+    def close(self):
+        pass
 
 
-def test_templated_human_goals_keep_the_constraints(webshop):
-    for human, templated in zip(webshop.human_goals(0, 50), webshop.templated_human_goals(0, 50, 1)):
-        assert {k: v for k, v in human.items() if k != 'instruction_text'} == \
-            {k: v for k, v in templated.items() if k != 'instruction_text'}
-        assert all(a in templated['instruction_text'] for a in human['attributes'])
+class FakeShop:
+    def new_session(self):
+        return FakeSession()
+
+    def score(self, purchase, goal):
+        return 1.0 if purchase['asin'] == goal['asin'] else 0.25
 
 
-def test_special_and_garbled_searches_are_invalid(webshop):
-    episode = webshop.new_episode()
-    for action in ['search[<r> shirt]', 'search[<a> cotton]', 'search[<c>]', 'search[<your query>]',
-                   'search[red shirt] then click[b0abc]']:
-        assert not episode.step(action)
-    episode.close()
+def env(kind, max_turns=5):
+    goal = None if kind == 'explore' else {'asin': 'b0001'}
+    return WebShopEnv(dict(kind=kind, instruction='i need red shoes', goal=goal), FakeShop(), max_turns, 2000,
+                      group_id=0, pair_index=0)
 
 
-def test_human_goals_score_their_own_product(webshop):
-    for goal in webshop.human_goals(0, len(webshop.server.goals)):
-        options = {f'option{i}': value for i, value in enumerate(goal['goal_options'])}
-        purchase = dict(asin=goal['asin'], options=options, price=webshop.prices[goal['asin']])
-        assert webshop.score(purchase, goal) > 0.0
+def agent_turn(agent, environment, text):
+    """One turn as Tunix's trajectory engine runs it: the agent parses the response, the env steps on its action."""
+    observation, reward, done, info = environment.step(agent.update_from_model(text).action)
+    agent.update_from_env(observation, reward, done, info)
+    return reward, done
 
 
-class ScriptedLLM:
-    """Stands in for vLLM: returns scripted responses, records every prompt and generation. Like vLLM with
-    logprobs=1, each step's dict holds the sampled token and a more likely top-1 token."""
-
-    def __init__(self, tokenizer, responses):
-        self.tokenizer, self.responses, self.prompts, self.generated = tokenizer, list(responses), [], []
-
-    def generate(self, prompts, sampling, lora_request, use_tqdm):
-        outputs = []
-        for prompt in prompts:
-            self.prompts.append(list(prompt['prompt_token_ids']))
-            text, stopped = self.responses.pop(0)
-            ids = self.tokenizer.encode(text, add_special_tokens=False)
-            ids += [self.tokenizer.convert_tokens_to_ids('<|im_end|>')] if stopped else []
-            self.generated.append((ids, [-0.1 * (k + 1) for k in range(len(ids))]))
-            logprobs = [{0: SimpleNamespace(logprob=-0.01), token: SimpleNamespace(logprob=-0.1 * (k + 1))}
-                        for k, token in enumerate(ids)]
-            outputs.append(SimpleNamespace(outputs=[SimpleNamespace(token_ids=ids, text=text, logprobs=logprobs)]))
-        return outputs
-
-
-def test_rebuilt_samples_match_what_the_model_saw(webshop):
-    from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained('Qwen/Qwen3-1.7B')
-    chat = ChatFormat(tokenizer, 'system prompt', max_observation_chars=2000)
-    # Valid; invalid (no such element); valid but cut off without an end-of-turn token (max_tokens reached).
-    llm = ScriptedLLM(tokenizer, [('Action: search[shirt]', True), ('Action: click[nonsense]', True),
-                                  ('Action: click[next >]', False)])
-    trajectory = Trajectory('buy a shirt', webshop.new_episode())
-    sampling = SimpleNamespace(max_tokens=16)
-    run_episodes(llm, sampling, None, chat, [trajectory], parse_action, max_turns=3, max_context=100000,
-                 force_final_action=None)
-    assert [t.valid for t in trajectory.turns] == [True, False, True]
-    samples = chat.samples('buy a shirt', trajectory.turns, only_valid=False)
-    assert len(samples) == len(llm.prompts) == 3
-    for (ids, mask, logprobs), prompt, (generated, generated_logprobs) in zip(samples, llm.prompts, llm.generated):
-        assert ids == prompt + generated and len(logprobs) == len(ids)
-        assert sum(mask) == len(generated) and all(mask[len(prompt):])
-        assert [lp for lp, m in zip(logprobs, mask) if m] == generated_logprobs  # the sampled token's, in order
-    assert 'invalid' in tokenizer.decode(llm.prompts[2]) and 'search[shirt]' in tokenizer.decode(llm.prompts[1])
-    # Imitation keeps only valid responses that ended with their end token.
-    assert len(chat.samples('buy a shirt', trajectory.turns, only_valid=True)) == 1
-    relabeled = chat.samples('buy a hat', trajectory.turns, only_valid=False)
-    assert all(r[0][-len(t.response_ids):] == t.response_ids for r, t in zip(relabeled, trajectory.turns))
-    assert 'buy a hat' in tokenizer.decode(relabeled[0][0])
+def test_parser_renders_an_episode_as_qwen3s_chat_template(tokenizer):
+    parser = QwenChatParser(tokenizer)
+    agent, environment = WebShopAgent(system_prompt(tokenizer)), env('practice')
+    observation, _ = environment.reset()
+    agent.update_from_env(observation, 0.0, False, {})
+    agent_turn(agent, environment, response('Search first.', call('search', 'red shoes')))
+    agent_turn(agent, environment, response('No call.', 'I will look at the results.'))
+    agent_turn(agent, environment, response('Open it.', call('click', 'b0001')))
+    ours = parser.parse(agent.chat_completions, add_generation_prompt=True, is_first_msg=True)
+    messages = [dict(role='system', content=SYSTEM_PROMPT)] + agent.chat_completions[1:]
+    theirs = tokenizer.apply_chat_template(messages, tools=TOOLS, add_generation_prompt=True, tokenize=False,
+                                           enable_thinking=True)
+    # Qwen3's template drops the reasoning of turns before the last user message (the no-call feedback); Tunix keeps
+    # every turn as generated, as the trained sequence does.
+    for dropped in ('Search first.', 'No call.'):
+        ours = ours.replace(f'<think>\n{dropped}\n</think>\n\n', '')
+    assert ours == theirs
+    assert theirs.count('<tool_call>') == 4  # twice in the system prompt's tool instructions, and both calls
 
 
-def test_forced_and_truncated_turns_are_not_trained(webshop):
-    from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained('Qwen/Qwen3-1.7B')
-    chat = ChatFormat(tokenizer, 'system prompt', max_observation_chars=2000)
-    # max_turns=1 applies the final action as a forced turn after one sampled turn; then a context that fits only the
-    # first prompt truncates the second turn.
-    forced = Trajectory('buy a shirt', webshop.new_episode())
-    run_episodes(ScriptedLLM(tokenizer, [('Action: search[shirt]', True)]), SimpleNamespace(max_tokens=16), None,
-                 chat, [forced], parse_action, max_turns=1, max_context=100000,
-                 force_final_action='click[back to search]')
-    assert [t.forced for t in forced.turns] == [False, True]
-    [(ids, _, _)] = chat.samples('x', forced.turns, False)
-    assert ids[-len(forced.turns[0].response_ids):] == forced.turns[0].response_ids
-    episode = webshop.new_episode()
-    first = chat.prompt('buy a shirt', [], episode.observation, episode.available_actions())
-    truncated = Trajectory('buy a shirt', episode)
-    run_episodes(ScriptedLLM(tokenizer, [('Action: search[shirt]', True)]), SimpleNamespace(max_tokens=16), None,
-                 chat, [truncated], parse_action, max_turns=5, max_context=len(first) + 16, force_final_action=None)
-    assert truncated.truncated and len(truncated.turns) == 1
+def test_parser_closes_a_cut_off_response(tokenizer):
+    parser = QwenChatParser(tokenizer)
+    complete = np.array(tokenizer.encode('<think>\nok\n</think>\n\nhi<|im_end|>', add_special_tokens=False))
+    tokens, appended = parser.update_assistant_end_tokens(complete)
+    assert appended == 0 and list(tokens) == list(complete)
+    tokens, appended = parser.update_assistant_end_tokens(complete[:-1])
+    assert appended == 1 and list(tokens) == list(complete)
 
 
-def test_parse_action_takes_only_the_action_line():
-    assert parse_action('Thought: pick a size before I click[buy now].\nAction: click[large]') == 'click[large]'
-    assert parse_action('Thought: not click[buy now] yet.\nAction: click [large]') is None
-    assert parse_action('Thought: not click[buy now] yet, first') is None  # cut off before its action
-    assert parse_action('Thought: my next action: click[buy now], once the size is') is None
-    assert parse_action('Action: click[large]\nNext action: click[buy now]') == 'click[large]'
-    assert parse_action('Action: unclick[buy now]') is None
-    assert parse_action('Action: search[boots traction: vibram]') == 'search[boots traction: vibram]'
+def test_tool_calls_are_read_after_the_reasoning_only():
+    agent = WebShopAgent('system')
+    agent.update_from_model(f"<think>\nmaybe {call('click', 'b0001')}\n</think>\n\n{call('search', 'red shoes')}")
+    (only,) = agent.trajectory.steps[-1].action.action
+    assert only['function']['name'] == 'search'
+    agent.update_from_model(f"<think>\ncut off while thinking {call('search', 'red shoes')}")
+    assert agent.trajectory.steps[-1].action.action[0]['function']['name'] == 'finish'  # Tunix's stand-in: no call
 
 
-def test_remote_webshop_matches_local(webshop, tmp_path, monkeypatch):
-    monkeypatch.setenv('WEBSHOP_AUTHKEY', os.urandom(16).hex())
-    socket_path = str(tmp_path / 'webshop.sock')
-    server = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), '..', 'tools', 'webshop_remote.py'),
-                               os.environ['WEBSHOP_DIR'], '1000', '0', socket_path], stdout=subprocess.PIPE, text=True)
-    try:
-        while server.stdout.readline().strip() != 'READY':
-            assert server.poll() is None, 'WebShop server exited before it was ready'
-        remote = RemoteWebShop(socket_path)
-        local_episode, remote_episode = webshop.new_episode(), remote.new_episode()
-        for action in ['search[shirt]', 'click[nonsense]']:
-            assert local_episode.step(action) == remote_episode.step(action)
-            assert local_episode.observation == remote_episode.observation
-            assert local_episode.available_actions() == remote_episode.available_actions()
-        product = next(a for a in remote_episode.available_actions() if re.fullmatch(r'click\[b0\w{8}\]', a))
-        assert remote_episode.step(product) and remote_episode.step('click[buy now]') and remote_episode.done
-        purchase = remote_episode.purchase
-        goal = remote.goal_from_purchase(purchase, 2, 7)
-        assert goal == webshop.goal_from_purchase(purchase, 2, 7)
-        assert goal is None or remote.score(purchase, goal) == 1.0
-        assert remote.random_product_goals(3, 2, 5) == webshop.random_product_goals(3, 2, 5)
-        remote_episode.close()
-        with pytest.raises(RuntimeError, match='KeyError'):
-            remote_episode.close()  # already closed: the server's error reaches the client
-    finally:
-        server.kill()
+def test_episode_turns_and_reward():
+    agent, environment = WebShopAgent('system'), env('practice', max_turns=10)
+    observation, _ = environment.reset()
+    assert observation.startswith('i need red shoes\n\nstart page') and 'search box' in observation
+    agent.update_from_env(observation, 0.0, False, {})
+    assert agent_turn(agent, environment, response('a', 'Would you like me to search?')) == (0.0, False)
+    assert agent.chat_completions[-1]['role'] == 'user'  # no call to respond to
+    agent_turn(agent, environment, response('b', call('click', 'b0001')))  # not on this page
+    agent_turn(agent, environment, response('c', call('search', 'red shoes') + call('search', 'shoes')))
+    agent_turn(agent, environment, response('d', call('search', 'red shoes')))
+    assert agent.chat_completions[-1]['role'] == 'tool' and 'b0001' in agent.chat_completions[-1]['content']
+    assert environment.valid_turns == [False, False, False, True]
+    agent_turn(agent, environment, response('e', call('click', 'b0001')))
+    assert agent_turn(agent, environment, response('f', call('click', 'buy now'))) == (1.0, True)
+
+
+def test_explorer_buys_at_the_turn_limit_but_practice_does_not():
+    for kind, last in (('explore', call('click', 'large')), ('practice', call('click', 'large')),
+                       ('explore', 'Shall I buy it?')):  # the purchase also follows a last turn without a call
+        agent, environment = WebShopAgent('system'), env(kind, max_turns=3)
+        agent.update_from_env(environment.reset()[0], 0.0, False, {})
+        agent_turn(agent, environment, response('a', call('search', 'red shoes')))
+        agent_turn(agent, environment, response('b', call('click', 'b0001')))
+        _, done = agent_turn(agent, environment, response('c', last))
+        assert done is True  # the turn limit
+        bought = kind == 'explore'
+        assert (environment.session.purchase is not None) == bought == environment.forced_purchase
+
+
+def test_trained_sequence_is_what_the_model_saw_and_rows_train_the_right_turns(tokenizer):
+    """An episode through Tunix's trajectory engine with scripted responses (valid, invalid, cut off at the token
+    limit, valid): every turn's prompt is the start of the trained sequence; rows end at the last trained token; an
+    imitated row trains only valid, complete responses; a relabeled prompt is the first prompt under the new
+    instruction."""
+    parser = QwenChatParser(tokenizer)
+    responses = [(response('a', call('search', 'red shoes')), True), (response('b', call('click', 'nope')), True),
+                 ('<think>\ncut off before', False), (response('c', call('click', 'b0001')), True)]
+    prompts = []
+
+    def model_call(chat, env, max_generation_steps):  # as SelfPlayLearner._model_call, with scripted responses
+        prompt = tokenizer.encode(parser.parse(chat, add_generation_prompt=True, is_first_msg=True),
+                                  add_special_tokens=False)
+        prompts.append(prompt)
+        text, stopped = responses.pop(0)
+        ids = np.array(tokenizer.encode(text, add_special_tokens=False) + [parser.eot_id] * stopped, np.int32)
+        return RolloutOutput(text=[tokenizer.decode(ids)], logits=None, tokens=[ids],
+                             left_padded_prompt_tokens=np.array([prompt]), logprobs=[np.full(len(ids), -0.5)])
+
+    agent, environment = WebShopAgent(system_prompt(tokenizer)), env('practice', max_turns=4)
+    engine = TrajectoryCollectEngine(agent, environment, model_call=model_call, tokenizer=tokenizer,
+                                     chat_parser=parser, max_response_length=100000)
+    trajectory = asyncio.run(engine.collect('Token'))
+    episode = Episode(trajectory, environment)
+    sequence = list(trajectory['prompt_tokens']) + list(trajectory['conversation_tokens'])
+    for prompt in prompts:
+        assert sequence[:len(prompt)] == prompt
+    learner = SelfPlayLearner.__new__(SelfPlayLearner)  # the row-building methods use only these
+    learner.tokenizer, learner.chat_parser = tokenizer, parser
+    learner.rl_engine = SimpleNamespace(rollout=SimpleNamespace(pad_id=tokenizer.pad_id))
+    assert environment.valid_turns == [True, False, False, True]
+    assert learner._response_cut(episode) == [False, False, True, False]
+    assert learner._clonable(episode) == [True, False, False, True]
+    assert not learner._retokenized(episode)
+
+    row = learner._row(episode, None, 0.5, SAMPLED)
+    assert list(row['prompt']) == prompts[0] and row['mask'][-1] == 1
+    assert list(row['completion']) == sequence[len(prompts[0]):len(prompts[0]) + len(row['completion'])]
+    assert row['completion'][-1] == parser.eot_id  # the last response, complete
+    imitated = learner._row(episode, None, 0.1, IMITATED)
+    responses_trained = [bool(imitated['mask'][start:end].any()) for start, end in learner._responses(episode)]
+    assert responses_trained == [True, False, False, True]
+
+    relabeled = learner._prompt(episode, 'i want blue boots')
+    first = parser.parse([trajectory['conversation_text'][0],
+                          dict(trajectory['conversation_text'][1],
+                               content=trajectory['conversation_text'][1]['content'].replace('i need red shoes',
+                                                                                             'i want blue boots'))],
+                         add_generation_prompt=True, is_first_msg=True)
+    assert list(relabeled) == tokenizer.encode(first, add_special_tokens=False)

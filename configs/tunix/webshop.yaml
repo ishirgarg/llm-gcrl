@@ -1,0 +1,67 @@
+# WebShop self-play (tools/webshop_tunix.py) on Tunix's agentic GRPO learner with vLLM (tpu-inference) rollouts.
+# Overrides tunix/cli/base_agentic_config.yaml. scripts/tunix/webshop.sh and scripts/tunix/train.sh set the rest:
+# model, mesh shape, lengths, LoRA, batch sizes, learning-rate schedule, group size, concurrency and paths.
+training_mode: "agentic_grpo"
+model_config:
+  model_source: "huggingface"
+  use_flash_attention: true
+  flash_attention_block_size: 256
+  remat_config: 3
+  rng_seed: 42
+actor_model_config:
+  mesh:
+    axis_names: "('fsdp','tp')"
+reference_model_config:
+  mesh: null
+  same_mesh_as: "actor"
+rollout_model_config:      # colocated: vLLM shares the trainer's chips (vllm_config.hbm_utilization splits HBM)
+  mesh: null
+  same_mesh_as: "actor"
+tokenizer_config:
+  tokenizer_type: "huggingface"
+  add_bos: False
+  add_eos: False           # the base config's True appends <|im_end|> to every prompt vLLM gets, closing the turn
+chat_parser_config:
+  type: "qwen"             # the learner adds its fixes (webshop_tunix.QwenChatParser)
+num_test_batches: 0
+num_train_epochs: 1
+rl_training_config:
+  actor_optimizer_config:
+    opt_type: "adamw"
+    schedule_type: "warmup_cosine_decay_schedule"
+    init_value: 0.0
+    b1: 0.9
+    b2: 0.99
+    weight_decay: 0.1
+    max_grad_norm: null  # no clipping unless GRAD_CLIP is set (the base config's default is 0.1)
+  eval_every_n_steps: 1000000   # required by Tunix; unused (no eval dataset: the learner runs its own evaluation)
+  metrics_logging_options:
+    project_name: "llm-gcrl"
+    flush_every_n_steps: 1
+  checkpointing_options:
+    save_interval_steps: 1000
+    max_to_keep: 1
+  profiler_options: {}
+rollout_config:            # the full distribution at temperature 1, as the trainer's log-probs model it
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 0                 # off; null keeps vLLM's default from the model's generation_config.json (Qwen3: 20)
+rollout_engine: "vllm"
+vllm_config:
+  server_mode: true        # the agentic learner sends each turn of each episode as its own request
+  async_scheduling: true
+  kwargs:
+    kv_cache_metrics: true
+    disable_log_stats: false
+offload_to_cpu: false
+# Dr. GRPO (arXiv 2503.20783), as in configs/tunix/grpo.yaml: reward minus the group mean, per-episode token sums
+# divided by a constant (the completion cap, MAX_TOKENS), no KL term, clip-higher 0.2 / 0.28.
+agentic_grpo_config:
+  num_iterations: 1
+  beta: 0.0
+  epsilon: 0.2
+  epsilon_high: 0.28
+  advantage_estimator: "drgrpo"
+  loss_agg_mode: "sequence-mean-token-scale"
+  episode_timeout: 7200
+  off_policy_steps: 0

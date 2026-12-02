@@ -1,12 +1,10 @@
-"""WebShop text environment for multi-turn agents, with goals that can be built from any purchase.
+"""WebShop text environment, with goals that can be built from any purchase. It runs in its own process with WebShop's
+dependencies (bs4, thefuzz, pyserini, Java), served to the trainer by tools/webshop_remote.py.
 
 One WebShop SimServer (products, search index, human goals) is shared by many browser sessions. Pages are rendered
 as text without WebShop's own instruction line, so the caller decides which instruction (human or self-generated)
 the agent sees. Purchases are scored with WebShop's unmodified reward function. Randomness comes in as integer seeds,
 so the same calls work through tools/webshop_remote.py.
-
-WebShop's own dependencies (bs4, thefuzz, pyserini, Java) are imported only by the classes that need them: trainers
-whose env lacks them import this module for parse_action and reach WebShop through tools/webshop_remote.py.
 """
 import gc
 import os
@@ -17,7 +15,6 @@ import uuid
 
 # Greedy so option values containing ']' (e.g. "[2 pack] black") parse whole, as in WebShop's own parser.
 ACTION_PATTERN = re.compile(r'\b(search|click)\[(.+)\]', re.IGNORECASE)
-ACTION_MARKER = re.compile(r'^\W*action\s*:', re.IGNORECASE | re.MULTILINE)  # 'Action:' starting a line
 # Labels of WebShop's buttons: a click names only a text, and WebShop resolves these before options.
 NAVIGATION_LABELS = {'search', 'back to search', '< prev', 'next >', 'description', 'features', 'reviews',
                      'attributes', 'buy now'}
@@ -87,8 +84,8 @@ class WebShop:
                 goals.append(goal)
         return goals
 
-    def new_episode(self):
-        return Episode(self.server)
+    def new_session(self):
+        return Session(self.server)
 
     def score(self, purchase, goal):
         """WebShop reward of a purchase against a goal, in [0, 1]; 1 means every constraint is met."""
@@ -162,7 +159,7 @@ def instruction_from_goal(goal, option_phrases, rng):
     return text
 
 
-class Episode:
+class Session:
     """One browser session. Actions are 'search[query]' or 'click[element]'; invalid actions leave the page as is."""
 
     def __init__(self, server):
@@ -213,7 +210,7 @@ class Episode:
         return actions + [f'click[{c}]' for c in self.clickables]
 
     def step(self, action):
-        """Apply an action string; returns True if it was valid. Clicking 'buy now' ends the episode."""
+        """Apply an action string; returns True if it was valid. Clicking 'buy now' makes the purchase."""
         match = ACTION_PATTERN.fullmatch(action.strip())
         if match is None:
             return False
@@ -244,18 +241,6 @@ class Episode:
         mapping.update({o.get('value').strip(): o for o in soup.select('input[type="radio"]')})
         return mapping
 
-    @property
-    def done(self):
-        return self.purchase is not None
-
     def close(self):
         self.server.user_sessions.pop(self.session_id, None)
 
-
-def parse_action(text):
-    """The well-formed action on the line after a response's last 'Action:' marker, the format the system prompt asks
-    for; None if there is none. Actions mentioned anywhere else (e.g. in the thought) are never taken."""
-    markers = list(ACTION_MARKER.finditer(text))
-    rest = text[markers[-1].end():].strip() if markers else ''
-    match = ACTION_PATTERN.search(rest.splitlines()[0]) if rest else None
-    return None if match is None else match.group(0)

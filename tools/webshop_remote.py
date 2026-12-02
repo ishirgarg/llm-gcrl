@@ -7,31 +7,32 @@ webshop_env.WebShop. Both sides read the connection key (hex) from $WEBSHOP_AUTH
 """
 import os
 import sys
+import threading
 import traceback
 from multiprocessing.connection import Client, Listener
 
 
 class Server:
-    """WebShop's methods, with episodes kept server-side and addressed by id."""
+    """WebShop's methods, with browser sessions kept server-side and addressed by id."""
 
     def __init__(self, webshop):
         self.webshop = webshop
-        self.episodes = {}
+        self.sessions = {}
 
-    def new_episode(self):
-        episode = self.webshop.new_episode()
-        self.episodes[episode.session_id] = episode
-        return episode.session_id, episode.observation, episode.available_actions()
+    def new_session(self):
+        session = self.webshop.new_session()
+        self.sessions[session.session_id] = session
+        return session.session_id, session.observation, session.available_actions()
 
-    def step(self, episode_id, action):
-        episode = self.episodes[episode_id]
-        valid = episode.step(action)
-        return valid, episode.observation, episode.available_actions(), episode.purchase
+    def step(self, session_id, action):
+        session = self.sessions[session_id]
+        valid = session.step(action)
+        return valid, session.observation, session.available_actions(), session.purchase
 
-    def close(self, episode_id):
-        self.episodes.pop(episode_id).close()
+    def close(self, session_id):
+        self.sessions.pop(session_id).close()
 
-    def __getattr__(self, name):  # goal_from_purchase, score, human_goals, num_human_goals, random_product_goals
+    def __getattr__(self, name):  # the rest of WebShop's methods
         return getattr(self.webshop, name)
 
 
@@ -53,43 +54,43 @@ def serve(webshop_dir, num_products, seed, socket_path):
 
 
 class RemoteWebShop:
+    """Thread-safe: concurrent sessions share the one connection, one call at a time."""
+
     def __init__(self, socket_path):
         self.connection = Client(socket_path, family='AF_UNIX', authkey=bytes.fromhex(os.environ['WEBSHOP_AUTHKEY']))
+        self.lock = threading.Lock()
 
     def call(self, method, *args):
-        self.connection.send((method, args))
-        ok, value = self.connection.recv()
+        with self.lock:
+            self.connection.send((method, args))
+            ok, value = self.connection.recv()
         if not ok:
             raise RuntimeError(f'WebShop server failed in {method}:\n{value}')
         return value
 
-    def new_episode(self):
-        return RemoteEpisode(self, *self.call('new_episode'))
+    def new_session(self):
+        return RemoteSession(self, *self.call('new_session'))
 
-    def __getattr__(self, name):  # goal_from_purchase, score, human_goals, num_human_goals, random_product_goals
+    def __getattr__(self, name):  # the rest of WebShop's methods
         return lambda *args: self.call(name, *args)
 
 
-class RemoteEpisode:
-    """The interface of webshop_env.Episode, with the page state cached from the last server reply."""
+class RemoteSession:
+    """The interface of webshop_env.Session, with the page state cached from the last server reply."""
 
-    def __init__(self, shop, episode_id, observation, actions):
-        self.shop, self.episode_id = shop, episode_id
+    def __init__(self, shop, session_id, observation, actions):
+        self.shop, self.session_id = shop, session_id
         self.observation, self.actions, self.purchase = observation, actions, None
 
     def available_actions(self):
         return self.actions
 
     def step(self, action):
-        valid, self.observation, self.actions, self.purchase = self.shop.call('step', self.episode_id, action)
+        valid, self.observation, self.actions, self.purchase = self.shop.call('step', self.session_id, action)
         return valid
 
-    @property
-    def done(self):
-        return self.purchase is not None
-
     def close(self):
-        self.shop.call('close', self.episode_id)
+        self.shop.call('close', self.session_id)
 
 
 if __name__ == '__main__':

@@ -208,8 +208,8 @@ if os.environ.get("HER") == "1":
   hindsight.install()
 
 if os.environ.get("WEBSHOP_ARGS"):
-  # WebShop self-play (tools/webshop_tunix.py): each step's batch comes from a self-play iteration (multi-turn rollouts
-  # against a WebShop server) instead of from completions of the dataset's prompts.
+  # WebShop self-play (tools/webshop_tunix.py) on the agentic GRPO learner: each step is a self-play iteration of
+  # multi-turn episodes against a WebShop server.
   import webshop_tunix  # pylint: disable=g-import-not-at-top
   webshop_tunix.install()
 
@@ -289,9 +289,9 @@ _cli_config.HyperParameters.create_optimizer = _create_optimizer_clipped
 if os.environ.get("TIS") == "1":
   # Rollout-vs-trainer mismatch: vLLM samples with its own kernels / bf16 merged weights, so pi_vllm != pi_trainer
   # on the same tokens. Truncated importance sampling re-weights each token's policy-gradient term by
-  # w = min(pi_trainer / pi_vllm, TIS_CAP) (detached). GRPO uses Tunix's built-in version (grpo_config.sampler_is
-  # "token", set by the launcher); for PPO the per-token GAE advantages are scaled by w, which equals scaling the
-  # clipped per-token loss for w >= 0. Mismatch statistics go to $LOG_ROOT/$RUN_NAME/mismatch[-<worker>].jsonl.
+  # w = min(pi_trainer / pi_vllm, TIS_CAP) (detached). GRPO uses Tunix's built-in version (sampler_is "token", set by
+  # the launcher; WebShop's learner computes the same weights itself, tools/webshop_tunix.py); for PPO the per-token
+  # GAE advantages are scaled by w, which equals scaling the clipped per-token loss for w >= 0. Mismatch statistics go to $LOG_ROOT/$RUN_NAME/mismatch[-<worker>].jsonl.
   import json as _json  # pylint: disable=g-import-not-at-top
   import numpy as _np  # pylint: disable=g-import-not-at-top
   from jax.experimental import multihost_utils as _mhu  # pylint: disable=g-import-not-at-top
@@ -537,7 +537,8 @@ _patch_lora_merged_sync()  # before tunix_eff wraps sync_weights, so its timing 
 if os.environ.get("EVAL_SETS"):
   import rl_eval  # pylint: disable=g-import-not-at-top
   rl_eval.install()  # before tunix_eff, so evaluation generations are not counted as rollouts
-tunix_eff.install()
+if not os.environ.get("WEBSHOP_ARGS"):  # its step accounting assumes one batched rollout per step; WebShop logs its own
+  tunix_eff.install()
 if os.environ.get("EVAL_SETS"):
   rl_eval.install_hooks()  # after tunix_eff, so evaluation time is not counted as weight-sync time
 
