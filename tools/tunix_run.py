@@ -1,10 +1,10 @@
-"""Tunix CLI launcher (GRPO or PPO) with the shared eff/* metrics, for either deployment mode:
+"""Tunix CLI launcher (GRPO, agentic GRPO or PPO) with the shared eff/* metrics, for either deployment mode:
 
   SINGLE_HOST=1 (scripts/single_host_env.sh): every host is an independent 4-chip TPU; no jax.distributed.
   otherwise: the whole multi-host slice runs one program; jax.distributed is initialised before Tunix starts
   (tunix.cli assumes single-host or Pathways).
 
-Usage: TUNIX_ALGO=grpo|ppo python tools/tunix_run.py <base_config.yaml> override_config_file=... key=value ...
+Usage: TUNIX_ALGO=grpo|ppo python tools/tunix_run.py <Tunix base config yaml> override_config_file=... key=value ...
 """
 import os
 import sys
@@ -358,33 +358,45 @@ if os.environ.get("TIS") == "1":
 if os.environ.get("PACK", "0") == "1":
   # Sequence packing (rl_training_config.max_seq_token_per_tpu, set by the launcher): training micro-steps run on
   # [fsdp rows x budget] chunks of whole sequences instead of every completion padded to the cap. Tunix unpads each
-  # TrainExample first; two gaps for our runs:
-  #   - it drops sampler_is_weights (the TIS correction) although the packer carries the field: put it back;
+  # TrainExample first; three gaps for our runs:
+  #   - it cuts each completion at the sum of its mask, which drops the end of a multi-turn episode (its environment
+  #     tokens are masked out): cut after the last trained token instead;
+  #   - it keeps only some per-token fields, dropping e.g. sampler_is_weights (the TIS correction): keep every field
+  #     the packer carries (packing.PER_TOKEN_FIELDS);
   #   - it reads every field with np.asarray, but trainer log-probs / TIS weights are multi-host sharded: gather
   #     them first (a collective; every process unpads the same examples in the same order).
   import dataclasses as _dc_pk  # pylint: disable=g-import-not-at-top
   import numpy as _np_pk  # pylint: disable=g-import-not-at-top
   from jax.experimental import multihost_utils as _mhu_pk  # pylint: disable=g-import-not-at-top
+  from tunix.rl import packing as _packing_pk  # pylint: disable=g-import-not-at-top
   from tunix.rl import utils as _rl_utils_pk  # pylint: disable=g-import-not-at-top
-  _orig_unpad = _rl_utils_pk.unpad_train_example
 
   def _host_pk(x):
     if isinstance(x, jax.Array) and not x.is_fully_addressable:
       return _np_pk.asarray(_mhu_pk.process_allgather(x, tiled=True))
-    return x
+    return None if x is None else _np_pk.asarray(x)
 
-  def _unpad_gathered(example):
-    example = _dc_pk.replace(example, **{f.name: _host_pk(getattr(example, f.name))
-                                         for f in _dc_pk.fields(example) if isinstance(getattr(example, f.name), jax.Array)})
-    items = _orig_unpad(example)
-    weights = getattr(example, "sampler_is_weights", None)
-    if weights is not None:
-      weights, mask = _np_pk.asarray(weights), _np_pk.asarray(example.completion_mask)
-      for i, item in enumerate(items):
-        item["sampler_is_weights"] = weights[i, :int(mask[i].sum())]
+  def _unpad(example):
+    fields = {f.name: _host_pk(getattr(example, f.name)) for f in _dc_pk.fields(example)
+              if f.name not in ("num_segments", "is_update_step")}
+    prompt_mask, completion_mask, advantages = fields["prompt_mask"], fields["completion_mask"], fields["advantages"]
+    items = []
+    for i in range(completion_mask.shape[0]):
+      p_len = int(prompt_mask[i].sum())
+      trained = _np_pk.flatnonzero(completion_mask[i])
+      c_len = int(trained[-1]) + 1 if trained.size else 0
+      start = prompt_mask.shape[1] - p_len  # prompts are left-padded
+      item = {"prompt_ids": fields["prompt_ids"][i, start:], "prompt_mask": prompt_mask[i, start:],
+              "completion_ids": fields["completion_ids"][i, :c_len], "completion_mask": completion_mask[i, :c_len],
+              "advantages": advantages[i, :c_len] if advantages.ndim == 2 else advantages[i],
+              "adv_is_per_token": advantages.ndim == 2,
+              "policy_version": None if fields.get("policy_version") is None else fields["policy_version"][i:i + 1]}
+      for name in _packing_pk.PER_TOKEN_FIELDS:
+        item[name] = None if fields.get(name) is None else fields[name][i, :c_len]
+      items.append(item)
     return items
 
-  _rl_utils_pk.unpad_train_example = _unpad_gathered
+  _rl_utils_pk.unpad_train_example = _unpad
 
   # Tunix builds each packed completion_mask with jnp.asarray(..., copy=False), which the TPU backend rejects
   # ("cannot convert ... with copy=False"); a host->device transfer always copies. Drop the flag in that module.

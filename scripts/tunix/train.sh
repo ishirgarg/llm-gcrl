@@ -14,7 +14,8 @@
 #   MODEL=Qwen/Qwen3-4B      HF id (Qwen3 dense or MoE)
 #   MAX_TOKENS=1024 MAX_PROMPT=768 NUM_BATCHES=4 VLLM_HBM=0.4 MESH=1x4 VLLM_MAX_SEQS=128 VLLM_MAX_BATCHED=8192
 #   TRAIN_MICRO=auto LOGPS_MICRO=1 ROLLOUT_MICRO=16   (micro-batches, in prompts)   OFFLOAD=false FORCE_FULL=0
-#   LOGPS_CHUNK=auto REMAT=3 PREFIX_CACHE=false XLA_OPT=1 BETA= LR= CRITIC_LR= WARMUP=1 GRAD_CLIP= DATA=polaris|math|countdown
+#   LOGPS_CHUNK=auto REMAT=3 PREFIX_CACHE=false XLA_OPT=1 BETA= LR= CRITIC_LR= WARMUP=1 DECAY_STEPS= GRAD_CLIP= DATA=polaris|math|countdown
+#   CONFIG=configs/tunix/$ALGO.yaml BASE_CONFIG=base_config.yaml ALGO_SECTION=${ALGO}_config
 #   EVAL_SETS=math500:4:3072,... EVAL_EVERY=25 (tools/rl_eval.py) VLLM_MAX_LEN=0 TIS=0 TIS_CAP=2.0
 #   COUNTDOWN_NUMBERS=4|3-4 COUNTDOWN_THINKING=0 HER=0 HER_GOALS=1 HER_COEF=1.0 HER_SOURCE=answer|trajectory (Countdown hindsight relabeling, tools/hindsight.py) COUNTDOWN_TARGETS=10-100
 # Storage: HF weights -> worker-local $SCRATCH; checkpoints/tensorboard -> $CKPT_ROOT/tunix/$RUN_NAME[/w-N] (GCS);
@@ -30,6 +31,11 @@ pick() {  # per-worker override VAR_W<id>, else VAR, else default
 HOST_MODE=$(pick HOST_MODE single)
 MODE=$(pick MODE lora)
 ALGO=$(pick ALGO grpo)               # grpo | ppo (actor + LoRA critic, configs/tunix/ppo.yaml)
+# Tunix config, the base config it overrides (base_agentic_config.yaml for the agentic learner) and its algorithm
+# section; scripts/tunix/webshop.sh sets all three.
+CONFIG=$(pick CONFIG "$REPO/configs/tunix/$ALGO.yaml")
+BASE_CONFIG=$(pick BASE_CONFIG base_config.yaml)
+ALGO_SECTION=$(pick ALGO_SECTION "${ALGO}_config")
 MODEL=$(pick MODEL Qwen/Qwen3-4B)
 export MODEL   # effmetrics reads it for the MFU parameter count
 MAX_TOKENS=$(pick MAX_TOKENS 1024)
@@ -164,7 +170,8 @@ else
   if [ "$ALGO" = ppo ]; then MODE_ARGS+=(critic_model_config.load_dtype=float32); fi
 fi
 OPT_ARGS=()
-DECAY_STEPS=$(( NUM_BATCHES > WARMUP ? NUM_BATCHES : WARMUP + 1 ))   # optax needs decay_steps > warmup_steps
+DECAY_STEPS=$(pick DECAY_STEPS "$NUM_BATCHES")   # optimizer updates over the run (default one per step)
+DECAY_STEPS=$(( DECAY_STEPS > WARMUP ? DECAY_STEPS : WARMUP + 1 ))   # optax needs decay_steps > warmup_steps
 LR_END=$(pick LR_END "$LR")          # cosine decay to LR_END over the run (default: constant LR after warmup)
 if [ -n "$LR" ]; then  # linear warmup, then cosine from LR to LR_END
   OPT_ARGS+=(rl_training_config.actor_optimizer_config.peak_value="$LR" rl_training_config.actor_optimizer_config.end_value="$LR_END"
@@ -179,7 +186,7 @@ if [ -n "$GRAD_CLIP" ]; then
   OPT_ARGS+=(rl_training_config.actor_optimizer_config.max_grad_norm="$GRAD_CLIP")
   if [ "$ALGO" = ppo ]; then OPT_ARGS+=(rl_training_config.critic_optimizer_config.max_grad_norm="$GRAD_CLIP"); fi
 fi
-if [ -n "$BETA" ]; then OPT_ARGS+=("${ALGO}_config.beta=$BETA"); fi
+if [ -n "$BETA" ]; then OPT_ARGS+=("$ALGO_SECTION.beta=$BETA"); fi
 if [ "$PACK" = 1 ]; then
   OPT_ARGS+=(rl_training_config.max_seq_token_per_tpu="$PACK_BUDGET" rl_training_config.max_segments_per_packed_row="$PACK_MAX_SEGMENTS")
 fi
@@ -188,11 +195,12 @@ if [ "$TIS" = 1 ]; then
   if [ "$ALGO" = ppo ]; then
     export ONPOLICY_OLD_LOGPS=0   # the trainer log-prob pass is needed for the weights
   else
-    OPT_ARGS+=(grpo_config.use_rollout_logps=true grpo_config.sampler_is=token grpo_config.sampler_is_threshold="$TIS_CAP")
+    OPT_ARGS+=("$ALGO_SECTION.use_rollout_logps=true" "$ALGO_SECTION.sampler_is=token"
+               "$ALGO_SECTION.sampler_is_threshold=$TIS_CAP")
   fi
 fi
 source "$NFS_ROOT/venvs/maxtext/bin/activate"
-TUNIX_SRC=$NFS_ROOT/third_party/tunix      # same commit as the installed package; only used for base_config.yaml
+TUNIX_SRC=$NFS_ROOT/third_party/tunix      # same commit as the installed package; only used for its base configs
 if [ -z "${WANDB_API_KEY:-}" ]; then export WANDB_MODE=offline; fi
 export HF_TOKEN=${HF_TOKEN:-}               # Tunix's HF download prompts for login unless HF_TOKEN is set
 cd "$SCRATCH"                               # keep cwd off the tunix source tree
@@ -207,12 +215,12 @@ if [ "$ALGO" = ppo ]; then
   export PPO_GROUP=$GROUP
   ALGO_ARGS=()
 else
-  ALGO_ARGS=("grpo_config.num_generations=$GROUP")
+  ALGO_ARGS=("$ALGO_SECTION.num_generations=$GROUP")
 fi
 
 TUNIX_ALGO=$ALGO python3 "$REPO/tools/tunix_run.py" \
-  "$TUNIX_SRC/tunix/cli/base_config.yaml" \
-  override_config_file="$REPO/configs/tunix/${ALGO}.yaml" \
+  "$TUNIX_SRC/tunix/cli/$BASE_CONFIG" \
+  override_config_file="$CONFIG" \
   "reward_functions=[$REWARD_FUNCTIONS]" \
   model_config.model_name="$MODEL_NAME" \
   model_config.model_id="$MODEL" \
