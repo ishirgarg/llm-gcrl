@@ -11,11 +11,13 @@
 #   SP_HER_COEF=0.5 SP_IMITATION=0 SP_MAX_TURNS=20 SP_TURN_TOKENS=4096 SP_PAGE_CHARS=20000 SP_MINIBATCHES=4
 #   SP_CONCURRENCY=48 SP_EVAL_EVERY=5 SP_EVAL_GOALS=200 SP_TEST_GOALS=500 SP_PRODUCT_GOALS=200
 # Evaluation samples with the model's recommended settings (its generation_config.json), training at temperature 1.
-# Training: LoRA (rank 32 on every linear layer; the vLLM sync merges it into the weights), LR 8e-6 with cosine decay
+# Training: LoRA (rank 32 on every linear layer; the vLLM sync merges it into the weights), LR 3.2e-5 with cosine decay
 # to LR_END=LR/10 over the run's updates (SP_MINIBATCHES per iteration), WARMUP=5 updates, truncated importance
 # sampling (TIS_CAP=2.0) and sequence packing, always on. LoRA because one 4-chip host fits 16k-token episodes only
 # with LoRA (full fine-tuning in fp32: ~6k). Merging into vLLM's bf16 weights rounds away part of each update
-# (tools/tunix_run.py logs lost_fraction); TIS corrects for the resulting sampler-trainer mismatch.
+# (tools/tunix_run.py logs lost_fraction); TIS corrects for the resulting sampler-trainer mismatch. LR sweep (human-dev
+# success after ~110-145 of 150 iterations, reference / plain self-play): 4e-6 -/13%, 8e-6 26/21%, 1.6e-5 29/25%,
+# 3.2e-5 33/31%; the base model scores 10-17%.
 # Per-host outputs: $LOG_ROOT/<run>/<worker>/ (metrics.jsonl, samples/), WebShop server log webshop-<worker>.log.
 set -euo pipefail
 
@@ -80,7 +82,7 @@ export WEBSHOP_ARGS="--run-dir $LOG_ROOT/$RUN_NAME/$WORKER --seed $SEED --goal-s
   --eval-every $(pick SP_EVAL_EVERY 5) --eval-goals $(pick SP_EVAL_GOALS 200) --test-goals $(pick SP_TEST_GOALS 500)
   --random-product-goals $(pick SP_PRODUCT_GOALS 200)"
 echo "worker=$WORKER webshop args: $WEBSHOP_ARGS"
-MODEL=$(pick MODEL Qwen/Qwen3-1.7B); MODE=$(pick MODE lora); LR=$(pick LR 8e-6)
+MODEL=$(pick MODEL Qwen/Qwen3-1.7B); MODE=$(pick MODE lora); LR=$(pick LR 3.2e-5)
 LR_END=$(pick LR_END "$(awk "BEGIN {print $LR / 10}")")   # cosine decay to a tenth unless set
 WARMUP=$(pick WARMUP 5); GRAD_CLIP=$(pick GRAD_CLIP 1.0); VLLM_HBM=$(pick VLLM_HBM 0.35)
 LOGPS_CHUNK=$(pick LOGPS_CHUNK 1024)
