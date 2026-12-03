@@ -1,5 +1,5 @@
 #!/bin/bash
-# Laptop-side helper for driving the multi-host TPU slice over SSH.
+# Laptop-side helper for the TPU slices over SSH (every host runs its own single-host job).
 # It only sends commands; it never copies data from the VM or bucket to this machine.
 #
 #   scripts/tpu.sh all  '<cmd>'        run a command on every worker

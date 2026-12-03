@@ -1,15 +1,16 @@
-# WebShop self-play (src/webshop_tunix.py) on Tunix's agentic GRPO learner with vLLM (tpu-inference) rollouts.
-# Overrides tunix/cli/base_agentic_config.yaml. scripts/tunix/webshop.sh and scripts/tunix/train.sh set the rest:
-# model, mesh shape, lengths, LoRA, batch sizes, learning-rate schedule, group size, concurrency and paths.
+# WebShop self-play (src/webshop_tunix.py) on Tunix's agentic GRPO learner, with vLLM (tpu-inference) rollouts on
+# the trainer's 4 chips. Overrides tunix/cli/base_agentic_config.yaml; scripts/webshop.sh sets what varies per run:
+# model and paths, lengths, learning-rate schedule, batch counts, group size, concurrency, vLLM memory and seed.
 training_mode: "agentic_grpo"
 model_config:
   model_source: "huggingface"
   use_flash_attention: true
   flash_attention_block_size: 256
-  remat_config: 3
+  remat_config: 3          # rematerialize each decoder layer
   rng_seed: 42
 actor_model_config:
   mesh:
+    shape: "(1,4)"
     axis_names: "('fsdp','tp')"
 reference_model_config:
   mesh: null
@@ -23,8 +24,11 @@ tokenizer_config:
   add_eos: False           # the base config's True appends <|im_end|> to every prompt vLLM gets, closing the turn
 chat_parser_config:
   type: "qwen"             # the learner adds its fixes (webshop_tunix.QwenChatParser)
+data_module: "webshop_tunix"
 num_test_batches: 0
 num_train_epochs: 1
+reward_functions: []       # the learner scores episodes itself
+offload_to_cpu: false
 rl_training_config:
   actor_optimizer_config:
     opt_type: "adamw"
@@ -33,8 +37,14 @@ rl_training_config:
     b1: 0.9
     b2: 0.99
     weight_decay: 0.1
-    max_grad_norm: null  # no clipping unless GRAD_CLIP is set (the base config's default is 0.1)
+    max_grad_norm: 1.0     # applied by src/tunix_run.py (Tunix's CLI drops it)
   eval_every_n_steps: 1000000   # required by Tunix; unused (no eval dataset: the learner runs its own evaluation)
+  mini_batch_size: 1            # one optimizer update per placeholder prompt
+  train_micro_batch_size: 1
+  compute_logps_micro_batch_size: 1
+  rollout_micro_batch_size: 1
+  compute_logps_chunk_size: 1024   # log-probs in 1024-token chunks: the [tokens, vocab] logits are what runs out of HBM
+  max_segments_per_packed_row: 32
   metrics_logging_options:
     project_name: "llm-gcrl"
     flush_every_n_steps: 1
@@ -46,16 +56,21 @@ rollout_config:            # the full distribution at temperature 1, as the trai
   temperature: 1.0
   top_p: 1.0
   top_k: 0                 # off; null keeps vLLM's default from the model's generation_config.json (Qwen3: 20)
+  return_logprobs: true    # for the TIS weights
+  rollout_vllm_delete_dst_buffers: true   # weight sync in chunks, freeing vLLM's old buffers as it goes
+  rollout_vllm_reshard_chunk_size: 16
 rollout_engine: "vllm"
 vllm_config:
   server_mode: true        # the agentic learner sends each turn of each episode as its own request
   async_scheduling: true
+  max_num_batched_tokens: 8192
   kwargs:
     kv_cache_metrics: true
     disable_log_stats: false
-offload_to_cpu: false
-# Dr. GRPO (arXiv 2503.20783), as in configs/tunix/grpo.yaml: reward minus the group mean, per-episode token sums
-# divided by a constant (the completion cap, MAX_TOKENS), no KL term, clip-higher 0.2 / 0.28.
+    enable_prefix_caching: false   # tpu-inference's prefix cache drops the end of prompts that hit it
+# Dr. GRPO (arXiv 2503.20783): reward minus the group mean, per-episode token sums divided by a constant (the
+# completion cap, MAX_TOKENS), no KL term, clip-higher 0.2 / 0.28, one pass over each iteration's episodes; per-token
+# truncated importance sampling against vLLM's log-probs (TIS, cap 2).
 agentic_grpo_config:
   num_iterations: 1
   beta: 0.0
@@ -63,5 +78,8 @@ agentic_grpo_config:
   epsilon_high: 0.28
   advantage_estimator: "drgrpo"
   loss_agg_mode: "sequence-mean-token-scale"
+  use_rollout_logps: true
+  sampler_is: "token"
+  sampler_is_threshold: 2.0
   episode_timeout: 7200
   off_policy_steps: 0

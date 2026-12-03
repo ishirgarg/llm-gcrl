@@ -1,18 +1,3 @@
-tpu_setup.sh
 site.env
-# kept local only (not needed on the TPU VMs)
-README.md
-RESULTS.md
-RL_RECIPES.md
-plots/
-src/plot_results.py
-scripts/verl/
-src/verl_polaris.py
-scripts/maxtext/grpo_math.sh
-scripts/maxtext/convert_qwen3_4b.sh
-src/maxtext_*.py
-configs/maxtext/
-scripts/tunix/ppo_math.sh
-configs/tunix/ppo_qwen3_4b_polaris.yaml
-scripts/maxtext/
 __pycache__/
+.DS_Store

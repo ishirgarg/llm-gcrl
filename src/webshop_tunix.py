@@ -1,6 +1,6 @@
 """Unsupervised goal-reaching RL on WebShop with Tunix's agentic GRPO learner: one policy explores the store and buys
-things, its purchases become goals, and the same policy practises reaching them. src/tunix_run.py installs this when
-WEBSHOP_ARGS is set; launch with scripts/tunix/webshop.sh.
+things, its purchases become goals, and the same policy practises reaching them. src/tunix_run.py installs this;
+launch with scripts/webshop.sh.
 
 Each iteration (one Tunix step):
   1. evaluate, every --eval-every iterations: one episode per held-out goal, human (dev split; after the last

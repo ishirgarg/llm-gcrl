@@ -2,7 +2,7 @@
 # VM-side: run a repo script on this worker with the shared env, logging to NFS.
 # Also runs the TPU hardware monitor sidecar (HBM, duty cycle) for the lifetime of the run.
 # usage: run_on_worker.sh <run_name> <repo-relative script> [VAR=value ...] [args...]
-#   leading UPPER_CASE=value args are exported as env vars (e.g. MAX_STEPS=4 SAVE_EVERY=2)
+#   leading UPPER_CASE=value args are exported as env vars (e.g. SP_ITERATIONS=3 LR_W2=1e-5)
 name=$1; script=$2; shift 2
 while [[ "${1:-}" =~ ^[A-Z_][A-Z0-9_]*= ]]; do export "$1"; shift; done
 source "$(dirname "$0")/vm_env.sh"
