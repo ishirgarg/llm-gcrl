@@ -1,4 +1,4 @@
-"""Tests for the WebShop environment (tools/webshop_env.py) and its socket server (tools/webshop_remote.py). Run in
+"""Tests for the WebShop environment (src/webshop_env.py) and its socket server (src/webshop_remote.py). Run in
 the WebShop env (WebShop's dependencies, its data and the 1000-product index), CPU only:
   WEBSHOP_DIR=... python -m pytest tests/test_webshop_env.py
 """
@@ -11,7 +11,7 @@ import threading
 
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tools'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 from webshop_env import WebShop  # noqa: E402
 from webshop_remote import RemoteWebShop  # noqa: E402
 
@@ -88,7 +88,7 @@ def test_human_goals_score_their_own_product(webshop):
 def test_remote_webshop_matches_local_and_serves_threads(webshop, tmp_path, monkeypatch):
     monkeypatch.setenv('WEBSHOP_AUTHKEY', os.urandom(16).hex())
     socket_path = str(tmp_path / 'webshop.sock')
-    server = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), '..', 'tools', 'webshop_remote.py'),
+    server = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), '..', 'src', 'webshop_remote.py'),
                                os.environ['WEBSHOP_DIR'], '1000', '0', socket_path], stdout=subprocess.PIPE, text=True)
     try:
         while server.stdout.readline().strip() != 'READY':

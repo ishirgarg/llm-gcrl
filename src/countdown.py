@@ -12,7 +12,7 @@ A goal is just (numbers, target), so any goal can be proposed and scored:
 The prompt asks for the closest expression when the target is out of reach, so (almost) every rollout reaches some
 goal that hindsight relabeling can use; the reward is still exact-match only.
 
-Tunix data module: create_dataset() yields training goals; eval_set(name) gives held-out goals for tools/rl_eval.py.
+Tunix data module: create_dataset() yields training goals; eval_set(name) gives held-out goals for src/rl_eval.py.
 Goals are generated from seeds (no download): random numbers, combined in a random order with random operations
 whose intermediate results stay positive integers, so every target is reachable. COUNTDOWN_TARGETS="lo-hi" sets
 the target range (default 10-100, as in TinyZero's Countdown-Tasks); COUNTDOWN_NUMBERS="3-4" draws each goal's

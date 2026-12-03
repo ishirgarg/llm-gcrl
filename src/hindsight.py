@@ -1,4 +1,4 @@
-"""Hindsight relabeling for goal-conditioned GRPO on Countdown (tools/countdown.py), installed by tools/tunix_run.py
+"""Hindsight relabeling for goal-conditioned GRPO on Countdown (src/countdown.py), installed by src/tunix_run.py
 when HER=1.
 
 Every prompt's group of G rollouts is sampled for its goal g = (numbers, target) as usual. Afterwards each group

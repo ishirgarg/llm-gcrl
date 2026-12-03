@@ -33,7 +33,7 @@ for size in 1000 0; do
   index=$([ $size = 1000 ] && echo indexes_1k || echo indexes)
   [ -d $index ] && continue
   mkdir -p resources_$name
-  python "$REPO/tools/webshop_index.py" "$WEBSHOP_DIR" $size resources_$name/documents.jsonl
+  python "$REPO/src/webshop_index.py" "$WEBSHOP_DIR" $size resources_$name/documents.jsonl
   python -m pyserini.index.lucene --collection JsonCollection --input resources_$name --index $index \
     --generator DefaultLuceneDocumentGenerator --threads 16 --storePositions --storeDocvectors --storeRaw
   rm -r resources_$name   # the documents are stored in the index (--storeRaw)

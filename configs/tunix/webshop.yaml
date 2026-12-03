@@ -1,4 +1,4 @@
-# WebShop self-play (tools/webshop_tunix.py) on Tunix's agentic GRPO learner with vLLM (tpu-inference) rollouts.
+# WebShop self-play (src/webshop_tunix.py) on Tunix's agentic GRPO learner with vLLM (tpu-inference) rollouts.
 # Overrides tunix/cli/base_agentic_config.yaml. scripts/tunix/webshop.sh and scripts/tunix/train.sh set the rest:
 # model, mesh shape, lengths, LoRA, batch sizes, learning-rate schedule, group size, concurrency and paths.
 training_mode: "agentic_grpo"

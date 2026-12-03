@@ -1,7 +1,7 @@
-"""WebShop (tools/webshop_env.py) in its own process, served on a local Unix socket, for trainers whose environment
+"""WebShop (src/webshop_env.py) in its own process, served on a local Unix socket, for trainers whose environment
 cannot install WebShop's dependencies (Java, pyserini, spaCy), e.g. the TPU venv.
 
-Usage (in the WebShop env): python tools/webshop_remote.py <webshop_dir> <num_products, 0 = full> <seed> <socket>
+Usage (in the WebShop env): python src/webshop_remote.py <webshop_dir> <num_products, 0 = full> <seed> <socket>
 It prints READY once the catalogue is loaded. RemoteWebShop(socket) then has the same interface as
 webshop_env.WebShop. Both sides read the connection key (hex) from $WEBSHOP_AUTHKEY.
 """

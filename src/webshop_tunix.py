@@ -1,5 +1,5 @@
 """Unsupervised goal-reaching RL on WebShop with Tunix's agentic GRPO learner: one policy explores the store and buys
-things, its purchases become goals, and the same policy practises reaching them. tools/tunix_run.py installs this when
+things, its purchases become goals, and the same policy practises reaching them. src/tunix_run.py installs this when
 WEBSHOP_ARGS is set; launch with scripts/tunix/webshop.sh.
 
 Each iteration (one Tunix step):
@@ -110,11 +110,11 @@ def create_dataset(size):
 
 
 def code_sha1():
-    """Hash of the code and launch configs (tools/, scripts/, configs/), saved with each run: the remote checkouts are
+    """Hash of the code and launch configs (src/, scripts/, configs/), saved with each run: the remote checkouts are
     copies, not git repositories."""
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     digest = hashlib.sha1()
-    for directory in ('tools', 'scripts', 'configs'):
+    for directory in ('src', 'scripts', 'configs'):
         for root, _, names in sorted(os.walk(os.path.join(repo, directory))):
             for name in sorted(names):
                 if name.endswith(('.py', '.sh', '.yaml')) and not name.startswith('.'):  # not macOS ._ files
@@ -173,7 +173,7 @@ class QwenChatParser(chat_template_parser.QwenChatTemplateParser):
 
 
 class WebShopEnv(base_environment.BaseTaskEnv):
-    """One WebShop browser session (tools/webshop_remote.py). The first observation is the instruction and the start
+    """One WebShop browser session (src/webshop_remote.py). The first observation is the instruction and the start
     page; each turn's tool call is a search or a click, answered with the page it leads to. Buying ends the episode
     with WebShop's score against the task's goal as reward (0 for exploration, which has no goal). An explorer still
     on a product page at the turn limit buys that product (not a sampled action, so never trained)."""

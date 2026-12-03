@@ -4,7 +4,7 @@
   otherwise: the whole multi-host slice runs one program; jax.distributed is initialised before Tunix starts
   (tunix.cli assumes single-host or Pathways).
 
-Usage: TUNIX_ALGO=grpo|ppo python tools/tunix_run.py <Tunix base config yaml> override_config_file=... key=value ...
+Usage: TUNIX_ALGO=grpo|ppo python src/tunix_run.py <Tunix base config yaml> override_config_file=... key=value ...
 """
 import os
 import sys
@@ -202,13 +202,13 @@ if os.environ.get("VL_NORM") == "1" and os.environ.get("TUNIX_ALGO", "grpo") == 
   _gl_vl.GRPOLearner._generate_and_compute_advantage = _gen_adv_vl_norm  # pylint: disable=protected-access
 
 if os.environ.get("HER") == "1":
-  # Goal-conditioned RL with hindsight relabeling on Countdown (tools/hindsight.py), GRPO or PPO: each group also
+  # Goal-conditioned RL with hindsight relabeling on Countdown (src/hindsight.py), GRPO or PPO: each group also
   # trains on copies relabeled to values its rollouts reached, importance-corrected by the TIS weights.
   import hindsight  # pylint: disable=g-import-not-at-top
   hindsight.install()
 
 if os.environ.get("WEBSHOP_ARGS"):
-  # WebShop self-play (tools/webshop_tunix.py) on the agentic GRPO learner: each step is a self-play iteration of
+  # WebShop self-play (src/webshop_tunix.py) on the agentic GRPO learner: each step is a self-play iteration of
   # multi-turn episodes against a WebShop server.
   import webshop_tunix  # pylint: disable=g-import-not-at-top
   webshop_tunix.install()
@@ -290,7 +290,7 @@ if os.environ.get("TIS") == "1":
   # Rollout-vs-trainer mismatch: vLLM samples with its own kernels / bf16 merged weights, so pi_vllm != pi_trainer
   # on the same tokens. Truncated importance sampling re-weights each token's policy-gradient term by
   # w = min(pi_trainer / pi_vllm, TIS_CAP) (detached). GRPO uses Tunix's built-in version (sampler_is "token", set by
-  # the launcher; WebShop's learner computes the same weights itself, tools/webshop_tunix.py); for PPO the per-token
+  # the launcher; WebShop's learner computes the same weights itself, src/webshop_tunix.py); for PPO the per-token
   # GAE advantages are scaled by w, which equals scaling the clipped per-token loss for w >= 0. Mismatch statistics go to $LOG_ROOT/$RUN_NAME/mismatch[-<worker>].jsonl.
   import json as _json  # pylint: disable=g-import-not-at-top
   import numpy as _np  # pylint: disable=g-import-not-at-top

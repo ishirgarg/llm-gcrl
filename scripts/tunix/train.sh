@@ -1,5 +1,5 @@
 #!/bin/bash
-# RL post-training on Countdown (tools/countdown.py) with Tunix GRPO or PPO and vLLM (tpu-inference) rollouts.
+# RL post-training on Countdown (src/countdown.py) with Tunix GRPO or PPO and vLLM (tpu-inference) rollouts.
 # Run it through the queue (scripts/queue.sh) or on all workers:
 #   scripts/tpu.sh launch <run> scripts/tunix/train.sh [VAR=value ...] [tunix key=value overrides...]
 # Full fine-tuning of Qwen3-4B-Thinking on a v5e-32 (GRPO; for PPO use ALGO=ppo CRITIC_LR=1e-5 VLLM_HBM=0.34 instead of VL_NORM=1):
@@ -16,8 +16,8 @@
 #   TRAIN_MICRO=auto LOGPS_MICRO=1 ROLLOUT_MICRO=16   (micro-batches, in prompts)   OFFLOAD=false FORCE_FULL=0
 #   LOGPS_CHUNK=auto REMAT=3 PREFIX_CACHE=false XLA_OPT=1 BETA= LR= CRITIC_LR= WARMUP=1 DECAY_STEPS= GRAD_CLIP= DATA=polaris|math|countdown
 #   CONFIG=configs/tunix/$ALGO.yaml BASE_CONFIG=base_config.yaml ALGO_SECTION=${ALGO}_config
-#   EVAL_SETS=math500:4:3072,... EVAL_EVERY=25 (tools/rl_eval.py) VLLM_MAX_LEN=0 TIS=0 TIS_CAP=2.0
-#   COUNTDOWN_NUMBERS=4|3-4 COUNTDOWN_THINKING=0 HER=0 HER_GOALS=1 HER_COEF=1.0 HER_SOURCE=answer|trajectory (Countdown hindsight relabeling, tools/hindsight.py) COUNTDOWN_TARGETS=10-100
+#   EVAL_SETS=math500:4:3072,... EVAL_EVERY=25 (src/rl_eval.py) VLLM_MAX_LEN=0 TIS=0 TIS_CAP=2.0
+#   COUNTDOWN_NUMBERS=4|3-4 COUNTDOWN_THINKING=0 HER=0 HER_GOALS=1 HER_COEF=1.0 HER_SOURCE=answer|trajectory (Countdown hindsight relabeling, src/hindsight.py) COUNTDOWN_TARGETS=10-100
 # Storage: HF weights -> worker-local $SCRATCH; checkpoints/tensorboard -> $CKPT_ROOT/tunix/$RUN_NAME[/w-N] (GCS);
 # metrics -> wandb + $LOG_ROOT/$RUN_NAME/eff[-w-N].jsonl (NFS).
 set -euo pipefail
@@ -39,7 +39,7 @@ ALGO_SECTION=$(pick ALGO_SECTION "${ALGO}_config")
 MODEL=$(pick MODEL Qwen/Qwen3-4B)
 export MODEL   # effmetrics reads it for the MFU parameter count
 MAX_TOKENS=$(pick MAX_TOKENS 1024)
-# LEN_SCHEDULE="4096:2,8192:2,...": profile several completion caps in one job (tools/tunix_run.py); sets
+# LEN_SCHEDULE="4096:2,8192:2,...": profile several completion caps in one job (src/tunix_run.py); sets
 # MAX_TOKENS to the largest cap and NUM_BATCHES to the total number of steps.
 LEN_SCHEDULE=$(pick LEN_SCHEDULE "")
 export LEN_SCHEDULE
@@ -65,7 +65,7 @@ VLLM_MAX_BATCHED=$(pick VLLM_MAX_BATCHED 8192)   # tokens per vLLM forward (boun
 # a divisor of BATCH. Bigger micro-steps amortise the per-micro-step FSDP weight all-gathers: at 1k, 1 -> 4 prompts
 # makes training 2.7x (GRPO) to 3.3x (PPO) faster.
 SEQ_LEN=$(( $(pick MAX_PROMPT 768) + $(pick MAX_TOKENS 1024) ))
-# HER=1: every group trains with HER_GOALS relabeled copies (tools/hindsight.py), so micro-steps hold more rows
+# HER=1: every group trains with HER_GOALS relabeled copies (src/hindsight.py), so micro-steps hold more rows
 HER=$(pick HER 0); HER_GOALS=$(pick HER_GOALS 1); HER_COEF=$(pick HER_COEF 1.0); HER_SOURCE=$(pick HER_SOURCE answer)
 HER_MAX_ACC=$(pick HER_MAX_ACC 1.0)
 export HER HER_GOALS HER_COEF HER_SOURCE HER_MAX_ACC
@@ -84,7 +84,7 @@ VLLM_RESHARD_CHUNK=$(pick VLLM_RESHARD_CHUNK 16)  # weight sync in chunks of N t
 # >0: compute logits/logprobs in sequence chunks of N tokens (rematerialized; saves HBM, costs some training time).
 # Default 1024 from 4k-token completions (the [tokens, 152k-vocab] fp32 logits are what runs out of HBM first).
 LOGPS_CHUNK=$(pick LOGPS_CHUNK $([ "$(pick MAX_TOKENS 1024)" -ge 4096 ] && echo 1024 || echo 0))
-export LOGPS_CHUNK                   # tools/tunix_run.py gives the reference (KL) pass the same chunking
+export LOGPS_CHUNK                   # src/tunix_run.py gives the reference (KL) pass the same chunking
 REMAT=$(pick REMAT 3)                # trainer activation remat: 3 = whole decoder layer, 2 = attention block, 1 = none
 PREFIX_CACHE=$(pick PREFIX_CACHE false)  # vLLM prefix caching corrupts rollouts that hit it (they lose the end of the prompt): keep off
 XLA_OPT=$(pick XLA_OPT 1)            # 1: async collectives / collective-compute overlap XLA flags (v5e, as MaxText)
@@ -99,26 +99,26 @@ SAMPLING_KWARGS=$(pick SAMPLING_KWARGS "")   # extra vLLM SamplingParams, python
 CRITIC_MICRO=${CRITIC_MICRO:-$((TRAIN_MICRO * GROUP))}   # PPO value pass: sequences per slice
 export CRITIC_MICRO
 # 1: correct the vLLM-vs-trainer log-prob mismatch with truncated importance sampling, w = min(pi_trainer/pi_vllm,
-# TIS_CAP) per token (tools/tunix_run.py). Costs one trainer log-prob pass per step. HER needs it: the same weights
+# TIS_CAP) per token (src/tunix_run.py). Costs one trainer log-prob pass per step. HER needs it: the same weights
 # correct relabeled rows for the change of goal.
 TIS=$(pick TIS $HER); TIS_CAP=$(pick TIS_CAP 2.0)
 if [ "$HER" = 1 ] && [ "$TIS" != 1 ]; then echo "HER=1 needs TIS=1" >&2; exit 1; fi
 export TIS TIS_CAP
 # 1 (default): sequence packing for the training micro-steps: whole sequences packed into rows of PACK_BUDGET
 # tokens (default prompt cap + completion cap, the memory of one padded row) instead of padding every completion
-# to the cap. Changes speed only; losses are per-sequence either way. tools/tunix_run.py fills two Tunix gaps.
+# to the cap. Changes speed only; losses are per-sequence either way. src/tunix_run.py fills two Tunix gaps.
 PACK=$(pick PACK 1); PACK_BUDGET=$(pick PACK_BUDGET $(( $(pick MAX_PROMPT 768) + $(pick MAX_TOKENS 1024) )))
 PACK_MAX_SEGMENTS=$(pick PACK_MAX_SEGMENTS 32)
 PACK_NORM=$(pick MAX_TOKENS 1024)   # Dr. GRPO loss constant under packing (= completion cap, as unpacked)
 export PACK PACK_NORM
-OVERLONG_FILTER=$(pick OVERLONG_FILTER 0)   # 1 (GRPO): truncated rollouts get no gradient (DAPO), tools/tunix_run.py
+OVERLONG_FILTER=$(pick OVERLONG_FILTER 0)   # 1 (GRPO): truncated rollouts get no gradient (DAPO), src/tunix_run.py
 export OVERLONG_FILTER
-VL_NORM=$(pick VL_NORM 0); VL_ALPHA=$(pick VL_ALPHA 1)   # 1 (GRPO): length-normalized advantages (VL Norm), tools/tunix_run.py
+VL_NORM=$(pick VL_NORM 0); VL_ALPHA=$(pick VL_ALPHA 1)   # 1 (GRPO): length-normalized advantages (VL Norm), src/tunix_run.py
 export VL_NORM VL_ALPHA
 VLLM_MAX_LEN=$(pick VLLM_MAX_LEN 0)  # >0: vLLM max_model_len (for evaluation longer than training rollouts)
 export VLLM_MAX_LEN
-DATA_MODULE=$(pick DATA_MODULE countdown)   # Tunix data module in tools/ (webshop_tunix: scripts/tunix/webshop.sh)
-REWARD_FUNCTIONS=$(pick REWARD_FUNCTIONS "$REPO/tools/countdown_reward.py")   # comma-separated reward files
+DATA_MODULE=$(pick DATA_MODULE countdown)   # Tunix data module in src/ (webshop_tunix: scripts/tunix/webshop.sh)
+REWARD_FUNCTIONS=$(pick REWARD_FUNCTIONS "$REPO/src/countdown_reward.py")   # comma-separated reward files
 MODEL_NAME=$(echo "${MODEL#*/}" | tr 'A-Z' 'a-z')   # Qwen/Qwen3-4B -> qwen3-4b (Tunix model name)
 # Checkpoints only matter for real training: profiling runs of models above 4B skip them (bucket cost).
 case "$MODEL" in *-0.6B|*-1.7B|*-4B) SAVE_CKPT=${SAVE_CKPT:-1} ;; *) SAVE_CKPT=${SAVE_CKPT:-0} ;; esac
@@ -156,7 +156,7 @@ esac
 SAMPLING_ARGS=()
 if [ -n "$SAMPLING" ]; then SAMPLING_ARGS=("rollout_config.rollout_vllm_sampling_kwargs={$SAMPLING}"); fi
 if [ "$MODE" = lora ]; then
-  export LORA_RANK=32 LORA_ALPHA=64.0   # tools/tunix_run.py merges LoRA into the weights synced to vLLM with alpha/rank
+  export LORA_RANK=32 LORA_ALPHA=64.0   # src/tunix_run.py merges LoRA into the weights synced to vLLM with alpha/rank
   LORA_MODULES='.*q_proj|.*k_proj|.*v_proj|.*o_proj|.*gate_proj|.*up_proj|.*down_proj'
   MODE_ARGS=("actor_model_config.lora_config={'rank': $LORA_RANK, 'alpha': $LORA_ALPHA, 'module_path': '$LORA_MODULES'}")
   # PPO critic: same backbone + value head, its own LoRA adapter (full fine-tuning when MODE=full)
@@ -218,7 +218,7 @@ else
   ALGO_ARGS=("$ALGO_SECTION.num_generations=$GROUP")
 fi
 
-TUNIX_ALGO=$ALGO python3 "$REPO/tools/tunix_run.py" \
+TUNIX_ALGO=$ALGO python3 "$REPO/src/tunix_run.py" \
   "$TUNIX_SRC/tunix/cli/$BASE_CONFIG" \
   override_config_file="$CONFIG" \
   "reward_functions=[$REWARD_FUNCTIONS]" \

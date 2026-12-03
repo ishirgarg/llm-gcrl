@@ -7,7 +7,7 @@
 # Per job: worker 0 git-pulls the NFS checkout and announces the job; every worker runs it via run_on_worker.sh.
 # When any worker's job exits, the cap passes, or $STATE/<seq>.abort appears, the remaining workers are killed
 # after GRACE_S (one crashed process leaves the others hanging in collectives) and their TPU holders cleaned up.
-# Worker 0 then appends tools/run_summary.py output to $LOG_ROOT/queue-<name>/summary.txt.
+# Worker 0 then appends src/run_summary.py output to $LOG_ROOT/queue-<name>/summary.txt.
 set -uo pipefail
 qname=$1
 source "$(dirname "$0")/vm_env.sh"
@@ -85,7 +85,7 @@ while true; do
       [ "$(ls "$STATE/$seq".clean.* 2>/dev/null | wc -l)" -ge "$NW" ] && break; sleep 10
     done
     { echo "=== $name  $(date -u +%m-%d_%H:%M)  $(( ($(date +%s) - t0) / 60 ))m  rc=$rc  :: $script $args"
-      "$NFS_ROOT/venvs/tools/bin/python" "$REPO/tools/run_summary.py" "$LOG_ROOT/$name" 2>&1 | head -40
+      "$NFS_ROOT/venvs/tools/bin/python" "$REPO/src/run_summary.py" "$LOG_ROOT/$name" 2>&1 | head -40
     } >> "$OUT/summary.txt"
     echo "$name" >> "$STATE/completed"
   else

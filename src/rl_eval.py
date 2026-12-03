@@ -1,7 +1,7 @@
 """Evaluation inside a Tunix RL run, sampled through the run's own vLLM rollout engine (= current policy weights).
 
   EVAL_SETS="countdown@256:2,countdown_hard_1000_9999:4:8192"
-                                           sets from tools/countdown.py, samples per problem, optional completion cap
+                                           sets from src/countdown.py, samples per problem, optional completion cap
   EVAL_EVERY=25                            before training (unless EVAL_SKIP_STEP0=1), every N policy updates,
                                            and after the last one
   EVAL_TEMPERATURE / EVAL_TOP_P            sampling for evaluation (default: the training rollout's)

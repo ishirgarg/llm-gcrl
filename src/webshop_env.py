@@ -1,10 +1,10 @@
 """WebShop text environment, with goals that can be built from any purchase. It runs in its own process with WebShop's
-dependencies (bs4, thefuzz, pyserini, Java), served to the trainer by tools/webshop_remote.py.
+dependencies (bs4, thefuzz, pyserini, Java), served to the trainer by src/webshop_remote.py.
 
 One WebShop SimServer (products, search index, human goals) is shared by many browser sessions. Pages are rendered
 as text without WebShop's own instruction line, so the caller decides which instruction (human or self-generated)
 the agent sees. Purchases are scored with WebShop's unmodified reward function. Randomness comes in as integer seeds,
-so the same calls work through tools/webshop_remote.py.
+so the same calls work through src/webshop_remote.py.
 """
 import gc
 import os

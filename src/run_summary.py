@@ -2,7 +2,7 @@
 includes compilation), peak HBM per chip over all workers, vLLM KV cache size, first OOM / error lines, and the
 evaluation results (eval.jsonl).
 
-usage: python3 tools/run_summary.py $LOG_ROOT/<run>
+usage: python3 src/run_summary.py $LOG_ROOT/<run>
 """
 import csv
 import glob

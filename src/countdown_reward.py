@@ -33,7 +33,7 @@ def _log(goals, completions, scores, relabeled):
 
 
 def countdown_reward(prompts, completions, numbers, target, relabeled=None, **kwargs):
-  """Tunix reward fn: per-row goal fields come from the dataset (and from tools/hindsight.py for relabeled rows)."""
+  """Tunix reward fn: per-row goal fields come from the dataset (and from src/hindsight.py for relabeled rows)."""
   del prompts, kwargs
   goals = [countdown.Goal.decode(n, t) for n, t in zip(numbers, target)]
   scores = [countdown.reward(g, c) for g, c in zip(goals, completions)]

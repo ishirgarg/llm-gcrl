@@ -2,7 +2,7 @@
 # One-time WebShop setup for the TPU slices; run on one worker (it writes NFS and the bucket, which all hosts share):
 #   scripts/tpu.sh w0 'bash $NFS_ROOT/<checkout>/scripts/tunix/webshop_setup.sh'
 # - a conda env with WebShop's dependencies on NFS ($CONDA_ROOT/envs/webshop): the trainer stays in the maxtext venv
-#   and reaches WebShop through tools/webshop_remote.py;
+#   and reaches WebShop through src/webshop_remote.py;
 # - WebShop's code on NFS ($NFS_ROOT/third_party/WebShop);
 # - its data and indexes, built on this host's local disk (scripts/webshop_data.sh) and uploaded to $BUCKET/webshop
 #   (datasets do not belong on NFS); scripts/tunix/webshop.sh copies them to each host's local disk at launch.

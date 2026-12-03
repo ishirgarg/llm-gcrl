@@ -10,7 +10,7 @@ worker=$(hostname | grep -o 'w-[0-9]*$')
 mkdir -p "$LOG_ROOT/$name"
 export RUN_NAME=$name WORKER=$worker
 
-"$NFS_ROOT/venvs/tools/bin/python" "$REPO/tools/hw_monitor.py" "$LOG_ROOT/$name/hw-$worker.csv" \
+"$NFS_ROOT/venvs/tools/bin/python" "$REPO/src/hw_monitor.py" "$LOG_ROOT/$name/hw-$worker.csv" \
   > /dev/null 2>&1 &
 monitor=$!
 trap 'kill $monitor 2>/dev/null' EXIT

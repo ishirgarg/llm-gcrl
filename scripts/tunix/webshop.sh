@@ -1,5 +1,5 @@
 #!/bin/bash
-# WebShop self-play (tools/webshop_tunix.py) on Tunix's agentic GRPO learner, one independent run per host:
+# WebShop self-play (src/webshop_tunix.py) on Tunix's agentic GRPO learner, one independent run per host:
 #   scripts/tpu.sh launch <run> scripts/tunix/webshop.sh [VAR=value ...] [tunix key=value overrides...]
 # On each host: copies WebShop's code, data and index (8.6 GB) to the RAM disk /dev/shm (once per boot; one-time
 # setup: scripts/tunix/webshop_setup.sh), starts the WebShop server in its own env, then trains through
@@ -15,7 +15,7 @@
 # to LR_END=LR/10 over the run's updates (SP_MINIBATCHES per iteration), WARMUP=5 updates, truncated importance
 # sampling (TIS_CAP=2.0) and sequence packing, always on. LoRA because one 4-chip host fits 16k-token episodes only
 # with LoRA (full fine-tuning in fp32: ~6k). Merging into vLLM's bf16 weights rounds away part of each update
-# (tools/tunix_run.py logs lost_fraction); TIS corrects for the resulting sampler-trainer mismatch. LR sweep (human-dev
+# (src/tunix_run.py logs lost_fraction); TIS corrects for the resulting sampler-trainer mismatch. LR sweep (human-dev
 # success after ~110-145 of 150 iterations, reference / plain self-play): 4e-6 -/13%, 8e-6 26/21%, 1.6e-5 29/25%,
 # 3.2e-5 33/31%; the base model scores 10-17%.
 # Per-host outputs: $LOG_ROOT/<run>/<worker>/ (metrics.jsonl, samples/), WebShop server log webshop-<worker>.log.
@@ -62,7 +62,7 @@ mkdir -p "$LOG_ROOT/$RUN_NAME"
 SERVER_LOG=$LOG_ROOT/$RUN_NAME/webshop-$WORKER.log
 rm -f "$WEBSHOP_SOCKET"
 # WebShop seed 0 for every run (it draws product prices and human goals' price ceilings): one environment for all.
-JAVA_HOME=$WEBSHOP_ENV/lib/jvm "$WEBSHOP_ENV/bin/python" "$REPO/tools/webshop_remote.py" "$LOCAL" 0 0 \
+JAVA_HOME=$WEBSHOP_ENV/lib/jvm "$WEBSHOP_ENV/bin/python" "$REPO/src/webshop_remote.py" "$LOCAL" 0 0 \
   "$WEBSHOP_SOCKET" > "$SERVER_LOG" 2>&1 &
 server=$!
 trap 'kill -9 $server 2>/dev/null' EXIT   # SIGKILL: the JVM inside the server (Lucene) swallows SIGTERM

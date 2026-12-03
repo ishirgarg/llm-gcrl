@@ -1,4 +1,4 @@
-"""Tests for the WebShop agent on Tunix (tools/webshop_tunix.py). Run in the TPU venv (Tunix, the Qwen3 tokenizer):
+"""Tests for the WebShop agent on Tunix (src/webshop_tunix.py). Run in the TPU venv (Tunix, the Qwen3 tokenizer):
   JAX_PLATFORMS=cpu python -m pytest tests/test_webshop_agent.py
 """
 import asyncio
@@ -14,7 +14,7 @@ from tunix.generate.tokenizer_adapter import TokenizerAdapter
 from tunix.rl.agentic.trajectory.trajectory_collect_engine import TrajectoryCollectEngine
 from tunix.rl.rollout.base_rollout import RolloutOutput
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tools'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
 from webshop_tunix import (ARGUMENT, BUY_ACTION, IMITATED, SAMPLED, SYSTEM_PROMPT, TOOLS, Episode,  # noqa: E402
                            QwenChatParser, SelfPlayLearner, WebShopAgent, WebShopEnv, system_prompt)
 
