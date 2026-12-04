@@ -1,0 +1,313 @@
+% Experiment 1 report. Build with `python make_report.py` (writes the figures and tables in build/, then runs pdflatex).
+\documentclass[10pt]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype,amsmath,amssymb,booktabs,graphicx,xcolor,caption}
+\usepackage[shortlabels]{enumitem}
+\usepackage[hidelinks]{hyperref}
+\captionsetup{font=small}
+\setlist{itemsep=1pt, topsep=3pt}
+\input{build/counts.tex}
+\newcommand{\pold}{\pi_{\mathrm{old}}}
+\newcommand{\clip}{\mathrm{clip}}
+
+\title{Experiment 1: WebShop goal-conditioned self-play\\with Tunix agentic GRPO (Qwen3-1.7B, LoRA)}
+\author{}
+\date{Runs of 1--4 December 2026. Generated from \texttt{data/} by \texttt{make\_report.py}.}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+\tableofcontents
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{What was run}
+
+\begin{itemize}
+\item \textbf{Task.} WebShop with the full catalogue (1.18M products). The agent is Qwen3-1.7B with thinking and native tool calls (\texttt{search}, \texttt{click}), trained with LoRA (rank 32) by Tunix's agentic GRPO learner on TPU v5e. Each run is 150 self-play iterations (600 optimizer updates) on one 4-chip host, one seed (0) per run.
+\item \textbf{Self-play arms.} The policy explores the store and buys products. Each purchase becomes a goal (product type, attributes, options, price ceiling) in an archive, and the policy practises archive goals with GRPO. The arms add hindsight relabeling (HER), imitation of the explorer, and Skew-Fit + MEGA goal selection, alone and combined (Section~\ref{sec:arms}).
+\item \textbf{Reference arm.} The same RL on WebShop's human training goals instead of self-generated goals; no exploration.
+\item \textbf{Evaluation.} No arm trains on an evaluated product. Every 5 iterations: 200 human dev goals and 200 goals built from uniformly random products. After training: the 500 human test goals, in their human wording and rewritten by the self-play template.
+\item \textbf{Launch 1} (code \texttt{e2e5895}): all 10 arms at LR $8\times10^{-6}$, plus reference and plain self-play at $4\times10^{-6}$, $1.6\times10^{-5}$ and $3.2\times10^{-5}$ (16 runs).
+\item \textbf{Launch 2} (code \texttt{474b968}): all 10 arms at LR $3.2\times10^{-5}$, plus reference and plain self-play at $6.4\times10^{-5}$ (12 runs). Plain self-play at $3.2\times10^{-5}$ stopped at iteration 106: no practice group had reward variance, so there were no training rows.
+\end{itemize}
+\numruns{} runs in total; Table~\ref{tab:runs} lists them.
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Main results}
+
+Success means reward 1 (every constraint met). All runs start from the same model, so the iteration-0 columns differ only by evaluation sampling. \emph{late}: mean of the six evaluations at iterations 125, 130, \dots, 150. $^\dagger$: stopped at iteration 106, so its last six evaluations (iterations 80--105) instead. \emph{Test}: one episode per goal after the last iteration, 500 human test goals in human wording (\emph{human}) and in template wording (\emph{templ.}). All numbers in percent except rewards.
+
+\begin{table}[h]
+\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\caption{Launch 1. Top block: all arms at LR $8\times10^{-6}$. Below: the learning-rate sweep of reference and plain self-play.}
+\label{tab:launch1}
+\input{build/results_launch1.tex}
+\end{table}
+
+\begin{table}[h]
+\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\caption{Launch 2. Top block: all arms at LR $3.2\times10^{-5}$. Below: reference and plain self-play at $6.4\times10^{-5}$.}
+\label{tab:launch2}
+\input{build/results_launch2.tex}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{build/legend.pdf}
+\includegraphics[width=\textwidth]{build/main_human_success.pdf}
+\includegraphics[width=\textwidth]{build/main_random_product_success.pdf}
+\caption{Evaluation success rate over training (raw, one point every 5 iterations; 200 goals per point). Panel (a): launch 1's reference and plain self-play runs at every LR, and launch 2's at $6.4\times10^{-5}$ (launch 2's at $3.2\times10^{-5}$ are in panel c).}
+\label{fig:main}
+\end{figure}
+
+\clearpage
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Methods}
+
+\subsection{Environment and reward}
+WebShop (Yao et al., 2022) is a simulated store: a search page, result pages (10 products per page), product pages with option groups (e.g.\ size, color) and tabs (description, features, reviews, attributes), and \emph{buy now}. The environment serves pages as text with WebShop's instruction line removed, so the instruction the agent gets is the learner's. Page text is cut at 20,000 characters, followed by whether the page has a search box and the list of clickable elements. An action is \texttt{search[query]} (only on a page with a search box) or \texttt{click[element]} (an element from the list). Invalid actions leave the page unchanged. Clicking \emph{buy now} ends the episode with a purchase $p$ = (product, chosen options, price).
+
+\paragraph{Goals.} A goal $g$ = (search query $q_g$, product category, product name, attributes $\mathcal{A}_g$, options $\mathcal{O}_g$, price ceiling $u_g$). Purchases are scored with WebShop's unmodified reward:
+\begin{equation}
+r(p, g) = r_{\mathrm{type}}(p, g)\cdot
+\frac{\sum_{a\in\mathcal{A}_g} \mathbb{1}[\mathrm{attr}(a, p)] + \sum_{o\in\mathcal{O}_g}\mathbb{1}[\mathrm{opt}(o, p)] + \mathbb{1}[\mathrm{price}(p)\le u_g]}{|\mathcal{A}_g| + |\mathcal{O}_g| + 1} \in [0, 1].
+\end{equation}
+\begin{itemize}
+\item $\mathrm{attr}(a, p)$: \texttt{fuzz.token\_set\_ratio} $>85$ with one of the product's attributes, else $a$ is a substring of the product's title, bullet points or description.
+\item $\mathrm{opt}(o, p)$: \texttt{token\_set\_ratio} $>85$ with one of the chosen options (colors normalized).
+\item $r_{\mathrm{type}}$ compares product types. Let $s$ be the fraction of the goal product name's nouns (spaCy) found in the purchased product's name. Then
+\[
+r_{\mathrm{type}} = \begin{cases}
+0 & s = 0,\\
+0.1 & 0 < s < 0.1,\\
+0.5 & s \ge 0.1 \text{ and not}\,(q_p = q_g \text{ or } |\mathrm{cat}_p\cap \mathrm{cat}_g| \ge 2 \text{ or } s > 0.2),\\
+1 & \text{otherwise},
+\end{cases}
+\]
+where $\mathrm{cat}$ are the levels of the product category path.
+\end{itemize}
+\textbf{Success} means $r = 1$. Price ceilings come from the thresholds $\{10, 20, \dots, 990\}$ dollars. WebShop seed 0 fixes product prices and human goals' ceilings for every run.
+
+\paragraph{Human goals.} WebShop's human-written instructions, in its fixed shuffle: test 0--499, dev 500--1499, train 1500+. Evaluation uses dev 500--699 and test 0--499.
+
+\paragraph{Goals from purchases.} \texttt{goal\_from\_purchase}($p$, $k$) builds a goal that $p$ satisfies exactly (reward 1):
+\begin{itemize}
+\item \emph{Visible attributes} $V(p)$: the product's attributes that appear as whole words in its title, bullet points or description. There is no goal if $V(p) = \emptyset$.
+\item $k\sim\mathrm{Uniform}\{1, 2\}$, and $\mathcal{A}_g$ is a uniform random subset of $V(p)$ of size $\min(k, |V(p)|)$.
+\item $\mathcal{O}_g$: the purchased options, except values with no ASCII letter or digit (WebShop's fuzzy match scores those 0).
+\item $u_g = \max$ of 2 draws without replacement from the 4 thresholds above the price, as WebShop draws human goals' ceilings. There is no ceiling if fewer than 2 thresholds remain.
+\item $q_g$, the category and the name are the product's.
+\end{itemize}
+The instruction comes from a template: \textit{$\langle$opener$\rangle$ $\langle q_g\rangle$ that is $\langle a_1\rangle$ and $\langle a_2\rangle$ with $\langle$name$\rangle$: $\langle$value$\rangle$, and \dots, and price lower than $\langle u_g\rangle$ dollars}. The opener is drawn from \{i am looking for, i need, i want to buy, find me, i'm searching for, i would like\}.
+
+\paragraph{Random-product goals.} 200 products drawn uniformly from the catalogue (fixed seed, the same in every run), each with one random value per option group, built into goals as above. Products are skipped if an option value is not uniquely clickable (shared by two groups, equal to a button label, or spanning lines) or if they have no visible attribute.
+
+\paragraph{Templated test goals.} The 500 human test goals with the same constraints and scoring, but the instruction rewritten by the template above. An option is phrased \textit{name: value} when exactly one of the product's option groups has that value.
+
+\paragraph{Held-out products.} The products of all 200 dev, 500 test and 200 random-product goals are excluded from training:
+\begin{itemize}
+\item human training goals for them are removed;
+\item explorer purchases of them give no archive goal;
+\item HER never relabels to them.
+\end{itemize}
+
+\subsection{Agent}\label{sec:agent}
+\paragraph{Model and prompt.} Qwen3-1.7B with thinking on. The system prompt, followed by the tool schemas as Qwen3's chat template lists them, is:
+\begin{quote}\small
+You are an agent shopping on a website, on your own: there is no user to talk to, so never answer in text or ask questions. Each turn, think, then call exactly one tool: search, only when the page has a search box, or click, with the element copied exactly from the page's clickable elements. The episode ends when you click `buy now' on a product page.
+\end{quote}
+The first user message is the instruction followed by the start page. Each later turn's tool response is the new page.
+
+\paragraph{Turns.} Each turn the model writes \texttt{<think>}\dots\texttt{</think>}, then a Hermes-style \texttt{<tool\_call>} (Qwen3's native format), either \texttt{search(query)} or \texttt{click(element)}. Tool calls are read only after \texttt{</think>}. A turn is invalid if it has no call, several calls, or a call the page rejects. The page then stays the same, and the agent gets an error message followed by the page's search box and clickable elements again.
+
+\paragraph{Episode as one sequence.} The conversation is append-only (Tunix \texttt{ToolAgent}, Qwen chat parser). An episode is therefore one token sequence: the first prompt (system prompt, tools, instruction, start page; at most 1,024 tokens), then every turn's response and tool output.
+\begin{itemize}
+\item Only response tokens are trained (an assistant-token mask $m_t$).
+\item Two fixes to Tunix's Qwen parser: tool-call tags are not stripped from message text, and a response cut off at the per-turn cap gets the \texttt{<|im\_end|>} the next prompt closes it with (untrained).
+\item Each turn's prompt is the chat rendered as text and tokenized by vLLM. When a sampled response is not the tokenizer's canonical tokenization, the next turns see it re-tokenized (\texttt{practice/retokenized} counts these episodes).
+\end{itemize}
+
+\paragraph{Limits.}
+\begin{itemize}
+\item 4,096 generated tokens per turn and 20 turns per episode.
+\item A budget of 16,384 tokens per episode (1,024 prompt + 15,360). The episode stops when the budget is reached.
+\item An explorer still on a product page at the turn limit buys that product. This forced purchase is an environment action and is never trained.
+\end{itemize}
+
+\paragraph{Sampling.} vLLM (tpu-inference) runs colocated on the trainer's 4 chips (35\% of HBM, at most 48 concurrent episodes, prefix caching off).
+\begin{itemize}
+\item Training rollouts sample the full distribution: temperature 1, top-$p$ 1, top-$k$ off.
+\item Evaluation uses the model's recommended settings from its \texttt{generation\_config.json}: temperature 0.6, top-$p$ 0.95, top-$k$ 20.
+\end{itemize}
+
+\subsection{Self-play iteration}
+Each iteration $i = 0, \dots, 149$ is one Tunix step:
+\begin{enumerate}[1.]
+\item \textbf{Evaluate} when $i \bmod 5 = 0$: one episode per goal, 200 human dev goals and 200 random-product goals. After the last iteration (logged as iteration 150), the same sets plus the 500 test goals in human and in template wording.
+\item \textbf{Explore} (self-play arms): 64 episodes under the explorer instruction:
+\begin{quote}\small
+There is no specific task. Explore the store: search for any kind of product you like, look at a few products, then buy one of them (choose its options first if it has any).
+\end{quote}
+Once the archive is non-empty, it is followed by a novelty hint: \textit{Product types already explored a lot (prefer something else): $\langle$the 5 bins with the most goals$\rangle$.} Each purchase $p$ gives the goal \texttt{goal\_from\_purchase}($p$, $k$). Unless its product is held out, the goal is added to the archive bin $b = q_g$ (the product's search query). Explorer episodes are not trained.
+\item \textbf{Practise}: 16 goals, 8 episodes each (128 episodes, groups of $G = 8$).
+\begin{itemize}
+\item Self-play arms draw goals from the archive: a bin with probability $P(b)$ (Eq.~\ref{eq:archive}), then a goal uniformly within it, independently for each of the 16 goals.
+\item The reference arm draws 16 human training goals uniformly (human wording).
+\end{itemize}
+\item \textbf{Learn}: the iteration's training rows (GRPO, HER, imitation; Sections~\ref{sec:loss}--\ref{sec:arms}) are shuffled and split into 4 equal minibatches, one optimizer update each. Each row is used once. Then the merged weights are synced to vLLM.
+\end{enumerate}
+
+\paragraph{Archive selection (Skew-Fit / MEGA).} With $N_b$ goals in bin $b$:
+\begin{equation}\label{eq:archive}
+P(b) \propto N_b^{\,1+\alpha}\cdot\begin{cases} 4\hat p_b(1-\hat p_b) & \text{MEGA on}\\ 1 & \text{off}\end{cases},\qquad
+\hat p_b = \frac{1 + s_b}{2 + n_b},
+\end{equation}
+where $s_b$ is the number of successes among the bin's last $n_b \le 32$ practice attempts ($\mathrm{Beta}(1,1)$ posterior mean).
+\begin{itemize}
+\item $\alpha = 0$ samples goals uniformly (bins in proportion to their size).
+\item $\alpha = -1$ samples bins uniformly (Skew-Fit's maximum skew).
+\item $4\hat p(1-\hat p)$ down-weights bins that are mastered or currently unreachable (MEGA's achievability filter as a weight).
+\end{itemize}
+
+\subsection{Policy optimization}\label{sec:loss}
+\paragraph{Policies.} $\mu$ is vLLM's sampling policy. $\pold$ is the trainer's policy at the start of the iteration (Tunix's anchor), and $\pi_\theta$ the policy being updated. The rollout log-probs $\log\mu$ come from vLLM; $\log\pold$ is recomputed by the trainer on the packed rows before the first update.
+
+\paragraph{Advantages (Dr.\ GRPO).} For a practice group with rewards $r_1, \dots, r_G$:
+\[
+A_i = r_i - \tfrac{1}{G}\textstyle\sum_j r_j,
+\]
+with no standard-deviation normalization. A group whose rewards are all equal gives no rows. An iteration with fewer than 4 rows stops the run.
+
+\paragraph{Per-token loss.} For token $t$ of a row with advantage $A$:
+\begin{align}
+\rho_t &= \exp\!\big(\clip(\log\pi_\theta(y_t) - \log\pold(y_t), -20, 20)\big), \\
+w_t &= \begin{cases} \min\!\big(\exp(\clip(\log\pold(y_t) - \log\mu(y_t), -20, 20)),\ C\big) & \text{sampled and relabeled rows (TIS)}\\ 1 & \text{imitation rows}\end{cases}, \\
+\ell_t &= w_t\cdot\max\!\big(-A\rho_t,\ -A\,\clip(\rho_t, 1-\epsilon, 1+\epsilon_h)\big),
+\end{align}
+with $C = 2$, $\epsilon = 0.2$ and $\epsilon_h = 0.28$ (clip-higher); there is no dual clip. $w_t$ is a constant (no gradient). It corrects for the sampler--trainer mismatch (vLLM numerics, bf16 weight sync). For relabeled rows, it also corrects for the change of instruction (Section~\ref{sec:arms}).
+
+\paragraph{Aggregation} (Tunix \texttt{sequence-mean-token-scale}, Dr.\ GRPO's constant normalizer):
+\begin{equation}\label{eq:loss}
+\mathcal{L}(\theta) = \frac{1}{B}\sum_{i=1}^{B}\frac{1}{L_{\max}}\sum_t m_{i,t}\,\ell_{i,t},\qquad L_{\max} = 15{,}360,
+\end{equation}
+where $B$ is the number of rows in the minibatch. There is no KL term ($\beta_{\mathrm{KL}} = 0$) and no entropy bonus.
+
+\paragraph{Packing.} Rows are packed into sequences of 16,384 tokens (at most 32 rows each) with segment-aware attention and positions. Eq.~\ref{eq:loss} is applied per segment, so packing does not change the loss. Log-probs are computed in 1,024-token chunks.
+
+\paragraph{Optimizer.}
+\begin{itemize}
+\item AdamW with $\beta_1 = 0.9$, $\beta_2 = 0.99$ and weight decay 0.1.
+\item Global-norm gradient clipping at 1.0.
+\item Learning rate $\eta$: linear warmup from 0 over 5 updates, then cosine decay to $\eta/10$ at update 600.
+\end{itemize}
+
+\paragraph{LoRA and weight sync.}\label{sec:lora} LoRA with rank $r = 32$ and $\alpha = 64$ on the q, k, v, o, gate, up and down projections of every layer; the base weights $W$ are frozen. After each iteration's updates, vLLM receives, for every adapted matrix,
+\[
+W' = \mathrm{bf16}\big(W + \Delta\big),\qquad \Delta = \tfrac{\alpha}{r}AB.
+\]
+Each sync logs $\|\Delta\|_F$ (\texttt{lora/update\_norm}) and the fraction of the update lost to rounding, $\|W' - W - \Delta\|_F/\|\Delta\|_F$ (\texttt{lora/lost\_fraction}).
+
+\subsection{Arms}\label{sec:arms}
+\begin{table}[h]
+\centering\small
+\caption{Settings per arm, read from each run's \texttt{args.json}.}
+\label{tab:arms}
+\input{build/arms.tex}
+\end{table}
+
+\paragraph{Plain self-play.} Exploration, the archive with $\alpha = 0$ and no MEGA, and GRPO on the practice groups.
+
+\paragraph{Reference.} GRPO on human training goals; no exploration and no archive.
+
+\paragraph{HER (hindsight relabeling) with gate $\tau$ and coefficient $\lambda$.} Applied to every practice group whose mean reward is below $\tau$ ($\tau$ = \emph{all}: every group, implemented as $\tau = 1.01$):
+\begin{enumerate}[1.]
+\item Let $\mathcal{B}$ be the group's members that bought something. Members that bought nothing are left out.
+\item Go through $\mathcal{B}$ in random order. The first purchase $p_j$ whose product is neither held out nor the original goal's product, and that yields a goal, gives $g' = $ \texttt{goal\_from\_purchase}$(p_j, k)$.
+\item Rescore every member of $\mathcal{B}$ against the new goal: $r'_i = r(p_i, g')$.
+\item If the $r'_i$ are not all equal, each member of $\mathcal{B}$ becomes an extra row. The row's first prompt has its instruction replaced by $g'$'s, and its advantage is
+\[
+A'_i = \lambda\,\big(r'_i - \tfrac{1}{|\mathcal{B}|}\textstyle\sum_{j\in\mathcal{B}} r'_j\big).
+\]
+\end{enumerate}
+The original rows of the group are kept. For relabeled rows, $\log\pold$ is computed under $g'$, while $\log\mu$ was sampled under the original instruction. So $w_t = \min(\pold(y_t\mid g')/\mu(y_t\mid g), C)$.
+
+\paragraph{Imitation of the explorer with coefficient $\beta$.} Exploration keeps, for each new goal, the explorer episode whose purchase defined it (the \emph{demo}). This happens only if the explorer bought by itself (not forced) and its buying turn is valid and not cut off. After practice, a goal gets one extra row if two conditions hold:
+\begin{itemize}
+\item its best reward this iteration is below 1;
+\item it has a demo.
+\end{itemize}
+The row is the demo with its instruction replaced by the goal's. It has advantage $\beta$ and $w_t = 1$, and it trains only the demo's responses that were valid and not cut off. A goal drawn twice in one iteration is imitated once. At $\rho = 1$ the row's gradient is $\beta\,\nabla\!\sum_t m_t\log\pi_\theta(y_t)/L_{\max}$ (behavior cloning).
+
+\paragraph{Skew-Fit + MEGA.} Archive selection with $\alpha = -1$ and the $4\hat p(1-\hat p)$ weight (Eq.~\ref{eq:archive}).
+
+\paragraph{Combined.} Skew-Fit + MEGA, HER ($\tau = 0.8$, $\lambda = 0.5$) and imitation ($\beta = 0.1$).
+
+\subsection{Hyperparameters shared by all runs}
+\begin{table}[h]
+\centering\footnotesize
+\begin{tabular}{ll@{\hspace{1em}}ll}
+\toprule
+Model & Qwen3-1.7B, thinking on & Iterations / updates & 150 / 600 (4 per iteration) \\
+LoRA & $r = 32$, $\alpha = 64$, all linear layers & Learning rate $\eta$ & per run (Tables~\ref{tab:launch1}, \ref{tab:launch2}) \\
+Optimizer & AdamW (0.9, 0.99), wd 0.1 & LR schedule & warmup 5, cosine to $\eta/10$ \\
+Gradient clip & global norm 1.0 & Loss & Eq.~\ref{eq:loss}, $L_{\max} = 15{,}360$ \\
+PPO clip & $\epsilon = 0.2$, $\epsilon_h = 0.28$ & TIS cap $C$ & 2 \\
+KL / entropy terms & none & Advantage & Dr.\ GRPO, group size 8 \\
+Practice goals / iteration & 16 (128 episodes) & Explorer episodes / iteration & 64 \\
+Goal attributes $k$ & uniform in $\{1, 2\}$ & Novelty hint & top 5 bins \\
+MEGA window & last 32 attempts per bin & Training sampling & $T = 1$, top-$p$ 1, top-$k$ off \\
+Evaluation sampling & $T = 0.6$, top-$p$ 0.95, top-$k$ 20 & Evaluation & every 5 iterations \\
+Episode budget & 16,384 tokens (1,024 prompt) & Per-turn cap & 4,096 tokens \\
+Turns & 20 & Page text & 20,000 characters \\
+Packing & 16,384-token rows, $\le 32$ segments & vLLM & colocated, 35\% HBM, 48 concurrent \\
+Seed & 0 (learner, vLLM, WebShop) & Hardware & 1 host = 4 TPU v5e chips per run \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Runs}
+Each run used one host of the TPU v5e-32 slices \texttt{ishir-v5e32b} (log directories \texttt{ws-ag-b}, \texttt{ws-ag2-b}) or \texttt{ishir-v5e32c} (\texttt{ws-ag-c}, \texttt{ws-ag2-c}), with the trainer, vLLM and the WebShop server on that host. Launch 1 ran commit \texttt{e2e5895}, launch 2 commit \texttt{474b968}. The two differ only in \texttt{scripts/webshop.sh}'s default LR, and every run's LR was set explicitly. Run records (\texttt{data/*.json.gz}) hold, per run:
+\begin{itemize}
+\item \texttt{args.json} and the trainer settings;
+\item every line of \texttt{metrics.jsonl};
+\item the Tunix tensorboard scalars;
+\item the LoRA sync log;
+\item per-minute TPU memory and duty cycle.
+\end{itemize}
+\begin{table}[h]
+\centering\small
+\caption{All runs. Iters: self-play iterations completed.}
+\label{tab:runs}
+\input{build/runs.tex}
+\end{table}
+
+\clearpage
+% ---------------------------------------------------------------------------------------------------------------------
+\section{All training metrics}
+Every metric the runs recorded, one figure each (\nummetrics{} figures). Each figure has three panels with the same $y$ axis:
+\begin{enumerate}[(a)]
+\item reference (solid) and plain self-play (dashed) across learning rates: launch 1's at every LR, launch 2's at $6.4\times10^{-5}$;
+\item launch 1's arms at $8\times10^{-6}$;
+\item launch 2's arms at $3.2\times10^{-5}$.
+\end{enumerate}
+Titles give a descriptive name, the raw key in brackets, and the smoothing. Series recorded every iteration or update are smoothed with a trailing moving average (5 iterations, or 20 updates = 5 iterations); evaluation series are raw. Final test-set metrics, recorded once per run, are in Table~\ref{tab:test}.
+
+\begin{center}\includegraphics[width=\textwidth]{build/legend.pdf}\end{center}
+
+\subsection*{Metric glossary}
+\input{build/glossary.tex}
+
+\paragraph{Test evaluation} (once, after training). \texttt{eval/test\_human\_*} and \texttt{eval/test\_templated\_*}: success, score, purchase\_rate, truncated, turn\_limit and response\_cut, as for the dev goals, on the 500 human test goals in human and in template wording.
+
+\begin{table}[h]
+\centering\small\setlength{\tabcolsep}{3.5pt}
+\caption{Final test evaluation, every recorded metric (percent; reward as a fraction). Rows: launch, then as in Tables~\ref{tab:launch1} and~\ref{tab:launch2}.}
+\label{tab:test}
+\input{build/test.tex}
+\end{table}
+
+\clearpage
+\input{build/plots.tex}
+
+\end{document}
