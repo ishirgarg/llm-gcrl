@@ -1,10 +1,9 @@
-"""WebShop text environment, with goals that can be built from any purchase. It runs in its own process with WebShop's
-dependencies (bs4, thefuzz, pyserini, Java), served to the trainer by src/webshop_remote.py.
+"""WebShop text environment. It runs in its own process with WebShop's dependencies (bs4, thefuzz, pyserini, Java),
+served to the trainer by src/webshop_remote.py.
 
 One WebShop SimServer (products, search index, human goals) is shared by many browser sessions. Pages are rendered
-as text without WebShop's own instruction line, so the caller decides which instruction (human or self-generated)
-the agent sees. Purchases are scored with WebShop's unmodified reward function. Randomness comes in as integer seeds,
-so the same calls work through src/webshop_remote.py.
+as text without WebShop's own instruction line (the caller decides which instruction the agent sees) or the stats of
+a purchase (its score and hidden records). Purchases are scored with WebShop's unmodified reward function.
 """
 import gc
 import os
@@ -15,9 +14,6 @@ import uuid
 
 # Greedy so option values containing ']' (e.g. "[2 pack] black") parse whole, as in WebShop's own parser.
 ACTION_PATTERN = re.compile(r'\b(search|click)\[(.+)\]', re.IGNORECASE)
-# Labels of WebShop's buttons: a click names only a text, and WebShop resolves these before options.
-NAVIGATION_LABELS = {'search', 'back to search', '< prev', 'next >', 'description', 'features', 'reviews',
-                     'attributes', 'buy now'}
 
 
 def import_webshop(webshop_dir, num_products):
@@ -46,43 +42,17 @@ class WebShop:
     def __init__(self, webshop_dir, num_products, seed):
         file_path = import_webshop(webshop_dir, num_products)
         from web_agent_site.envs.web_agent_text_env import SimServer
-        from web_agent_site.engine.goal import PRICE_RANGE, get_reward
-        from thefuzz.utils import full_process
-        self.get_reward, self.price_range, self.fuzzy_normalize = get_reward, PRICE_RANGE, full_process
+        from web_agent_site.engine.goal import get_reward
+        self.get_reward = get_reward
         # SimServer draws product prices and goal price ceilings from the global RNG before its own seeded shuffle.
         random.seed(seed)
         with paused_gc():
             self.server = SimServer('http://127.0.0.1:3000', file_path, num_products=num_products, human_goals=True)
         self.products = self.server.product_item_dict
-        self.prices = self.server.product_prices
 
     def human_goals(self, start, stop):
         """Human goals by index in WebShop's fixed shuffle (baseline splits: test 0-500, dev 500-1500, train 1500+)."""
         return [dict(goal, human_index=i) for i, goal in enumerate(self.server.goals[start:stop], start)]
-
-    def num_human_goals(self):
-        return len(self.server.goals)
-
-    def random_product_goals(self, count, max_attributes, seed):
-        """Goals from uniformly random products (with random options), skipping products with no visible attribute.
-        Products and options come from their own RNG, so the products do not depend on max_attributes. Products with
-        an option value that a click cannot select (one shared by two option groups, equal to a button label, or
-        spanning lines) are skipped: such goals can be unreachable."""
-        product_rng, goal_rng = random.Random(seed), random.Random(seed + 1)
-        asins, goals = sorted(self.products), []
-        while len(goals) < count:
-            product = self.products[product_rng.choice(asins)]
-            values = [value.strip().lower() for group in product['options'].values() for value in group]
-            if len(set(values)) < len(values) or any(v in NAVIGATION_LABELS or len(v.splitlines()) > 1 for v in values):
-                continue
-            options = {name: product_rng.choice(values) for name, values in product['options'].items()}
-            purchase = dict(asin=product['asin'], options=options, price=self.prices[product['asin']])
-            # Two draws per goal whatever max_attributes is, so only the attribute counts depend on it.
-            num_attributes, goal_seed = 1 + goal_rng.getrandbits(32) % max_attributes, goal_rng.getrandbits(32)
-            goal = self.goal_from_purchase(purchase, num_attributes, goal_seed)
-            if goal is not None:
-                goals.append(goal)
-        return goals
 
     def new_session(self):
         return Session(self.server)
@@ -91,72 +61,6 @@ class WebShop:
         """WebShop reward of a purchase against a goal, in [0, 1]; 1 means every constraint is met."""
         product = self.products[purchase['asin']]
         return self.get_reward(product, goal, price=purchase['price'], options=purchase['options'])
-
-    def goal_from_purchase(self, purchase, num_attributes, seed):
-        """A WebShop-format goal that the purchase satisfies exactly, or None if the product has no visible attribute.
-
-        Attributes are restricted to ones whose text appears on the product's pages, so an agent can check them, and
-        the reward's substring fallback guarantees the purchase itself scores 1.
-        """
-        product = self.products[purchase['asin']]
-        # Newlines between fields, so an attribute cannot match across two of them.
-        page_text = '\n'.join([product['Title'], *product['BulletPoints'], product['Description']]).lower()
-        visible = sorted({a for a in product['Attributes']
-                          if a != 'DUMMY_ATTR' and re.search(rf'\b{re.escape(a)}\b', page_text)})  # whole words
-        if not visible:
-            return None
-        # The attributes get their own RNG, so the price ceiling and wording do not depend on num_attributes.
-        attributes = random.Random(seed).sample(visible, min(num_attributes, len(visible)))
-        rng = random.Random(seed + 1)
-        # WebShop's fuzzy option match (thefuzz, ASCII-only) scores 0 on values with no ASCII alphanumeric characters,
-        # so they cannot be goals.
-        options = {name: value for name, value in purchase['options'].items()
-                   if self.fuzzy_normalize(value, force_ascii=True)}
-        # The price ceiling is drawn the way WebShop draws it for human goals.
-        ceilings = [p for p in self.price_range if p > purchase['price']][:4]
-        price_upper = max(rng.sample(ceilings, 2)) if len(ceilings) >= 2 else 1000000
-        goal = dict(
-            asin=product['asin'], category=product['category'], query=product['query'], name=product['name'],
-            product_category=product['product_category'], attributes=attributes,
-            # A list of option values, as in human goals: WebShop scores dict-valued options as (name, value) tuples.
-            goal_options=list(options.values()), price_upper=price_upper,
-        )
-        option_phrases = [f'{name}: {value.strip()}' for name, value in options.items()]  # as the page shows it
-        goal['instruction_text'] = instruction_from_goal(goal, option_phrases, rng)
-        return goal
-
-    def templated_human_goals(self, start, stop, seed):
-        """Human goals with their instruction rewritten by the self-play template (same constraints, same scoring), so
-        policies trained on templated and on human instructions can be compared in one phrasing. Human goals list
-        option values without names; a value is phrased 'name: value' when exactly one of the product's options has
-        it, as self-play goals are."""
-        rng, goals = random.Random(seed), []
-        for goal in self.human_goals(start, stop):
-            product_options = self.products[goal['asin']]['options']
-            phrases = []
-            for value in goal['goal_options']:
-                names = [name for name, values in product_options.items() if value.lower() in map(str.lower, values)]
-                phrases.append(f'{names[0]}: {value}' if len(names) == 1 else value)
-            goals.append(dict(goal, instruction_text=instruction_from_goal(goal, phrases, rng)))
-        return goals
-
-
-OPENERS = ['i am looking for', 'i need', 'i want to buy', 'find me', "i'm searching for", 'i would like']
-
-
-def instruction_from_goal(goal, option_phrases, rng):
-    """Templated instruction naming the product type by its search query, never by the product title.
-
-    option_phrases: how each of the goal's options is stated (e.g. 'size: large').
-    """
-    text = f"{rng.choice(OPENERS)} {goal['query']}"
-    if goal['attributes']:
-        text += f" that is {' and '.join(goal['attributes'])}"
-    if option_phrases:
-        text += ' with ' + ', and '.join(option_phrases)
-    if goal['price_upper'] < 1000000:
-        text += f", and price lower than {goal['price_upper']:.2f} dollars"
-    return text
 
 
 class Session:
@@ -175,9 +79,10 @@ class Session:
     def _parse(self):
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(self.browser.page_source, 'html.parser')
-        instruction = soup.find(id='instruction-text')
-        if instruction is not None:
-            instruction.decompose()
+        # The instruction line, and the stats on the page after a purchase: its score, an MTurk code, and a hidden
+        # record of the product and of the server's own random goal (WebShop's text rendering keeps hidden elements).
+        for element in soup.select('#instruction-text, #stats'):
+            element.decompose()
         self.has_search_bar = soup.find(id='search_input') is not None
         # Page content (products, options) before navigation buttons: small models favour the first listed action.
         clickables = [a.get_text().strip().lower() for a in soup.find_all(class_='product-link')]

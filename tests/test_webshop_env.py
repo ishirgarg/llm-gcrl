@@ -3,7 +3,6 @@ the WebShop env (WebShop's dependencies, its data and the 1000-product index), C
   WEBSHOP_DIR=... python -m pytest tests/test_webshop_env.py
 """
 import os
-import random
 import re
 import subprocess
 import sys
@@ -21,21 +20,6 @@ def webshop():
     return WebShop(os.environ['WEBSHOP_DIR'], 1000, seed=0)
 
 
-def test_goal_from_purchase_scores_one(webshop):
-    rng = random.Random(0)
-    built = 0
-    for asin, product in list(webshop.products.items())[:300]:
-        options = {name: rng.choice(values) for name, values in product['options'].items() if rng.random() < 0.7}
-        purchase = dict(asin=asin, options=options, price=webshop.prices[asin])
-        goal = webshop.goal_from_purchase(purchase, rng.randint(1, 3), rng.getrandbits(32))
-        if goal is None:
-            continue
-        built += 1
-        assert webshop.score(purchase, goal) == 1.0, goal
-        assert product['Title'].lower() not in goal['instruction_text']
-    assert built > 100
-
-
 def test_scripted_purchase_and_invalid_actions(webshop):
     session = webshop.new_session()
     page = session.observation
@@ -51,23 +35,11 @@ def test_scripted_purchase_and_invalid_actions(webshop):
     assert session.step('click[buy now]')
     assert session.purchase['asin'] == product[6:-1].upper()
     assert (option is None) == (session.purchase['options'] == {})
+    # The page after a purchase has no stats: no score, MTurk code or hidden record of the product and goal.
+    assert session.observation.startswith('Thank you for shopping with us!')
+    for hidden in ('score', 'mturk', 'purchased', 'target', 'reward', 'asin', product[6:-1]):
+        assert hidden.lower() not in session.observation.lower(), hidden
     session.close()
-
-
-def test_random_product_goals_vary_only_attribute_counts(webshop):
-    for one, two in zip(webshop.random_product_goals(20, 1, 5), webshop.random_product_goals(20, 2, 5)):
-        assert (one['asin'], one['goal_options'], one['price_upper']) == (two['asin'], two['goal_options'],
-                                                                          two['price_upper'])
-        assert one['attributes'][0] in two['attributes']
-        assert one['instruction_text'].replace(' and '.join(one['attributes']), '') == \
-            two['instruction_text'].replace(' and '.join(two['attributes']), '')
-
-
-def test_templated_human_goals_keep_the_constraints(webshop):
-    for human, templated in zip(webshop.human_goals(0, 50), webshop.templated_human_goals(0, 50, 1)):
-        assert {k: v for k, v in human.items() if k != 'instruction_text'} == \
-            {k: v for k, v in templated.items() if k != 'instruction_text'}
-        assert all(a in templated['instruction_text'] for a in human['attributes'])
 
 
 def test_special_and_garbled_searches_are_invalid(webshop):
@@ -81,7 +53,7 @@ def test_special_and_garbled_searches_are_invalid(webshop):
 def test_human_goals_score_their_own_product(webshop):
     for goal in webshop.human_goals(0, len(webshop.server.goals)):
         options = {f'option{i}': value for i, value in enumerate(goal['goal_options'])}
-        purchase = dict(asin=goal['asin'], options=options, price=webshop.prices[goal['asin']])
+        purchase = dict(asin=goal['asin'], options=options, price=webshop.server.product_prices[goal['asin']])
         assert webshop.score(purchase, goal) > 0.0
 
 
@@ -101,11 +73,9 @@ def test_remote_webshop_matches_local_and_serves_threads(webshop, tmp_path, monk
             assert local_session.available_actions() == remote_session.available_actions()
         product = next(a for a in remote_session.available_actions() if re.fullmatch(r'click\[b0\w{8}\]', a))
         assert remote_session.step(product) and remote_session.step('click[buy now]')
-        purchase = remote_session.purchase
-        goal = remote.goal_from_purchase(purchase, 2, 7)
-        assert goal == webshop.goal_from_purchase(purchase, 2, 7)
-        assert goal is None or remote.score(purchase, goal) == 1.0
-        assert remote.random_product_goals(3, 2, 5) == webshop.random_product_goals(3, 2, 5)
+        goal = webshop.human_goals(0, 1)[0]
+        assert remote.human_goals(0, 1) == [goal]
+        assert remote.score(remote_session.purchase, goal) == webshop.score(remote_session.purchase, goal)
         remote_session.close()
         with pytest.raises(RuntimeError, match='KeyError'):
             remote_session.close()  # already closed: the server's error reaches the client

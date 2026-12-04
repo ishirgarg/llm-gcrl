@@ -1,4 +1,4 @@
-"""Tunix's GRPO CLI with WebShop self-play (src/webshop_tunix.py) and our fixes to Tunix installed; one independent run
+"""Tunix's GRPO CLI with the WebShop learner (src/webshop_tunix.py) and our fixes to Tunix installed; one independent run
 per 4-chip TPU host (scripts/single_host_env.sh). scripts/webshop.sh runs it:
 
   python src/tunix_run.py <Tunix base config yaml> override_config_file=configs/webshop.yaml key=value ...

@@ -1,25 +1,27 @@
 #!/bin/bash
-# WebShop self-play (src/webshop_tunix.py) on Tunix's agentic GRPO learner, one independent run per 4-chip TPU host:
+# WebShop with LLM-described goals (src/webshop_tunix.py) on Tunix's agentic GRPO learner, one independent run per
+# 4-chip TPU host, each with its describer/judge replicas on other hosts of the slice:
 #   scripts/tpu.sh launch <run> scripts/webshop.sh [VAR=value ...] [Tunix key=value overrides...]
-# On each host: copies WebShop's code, data and index (8.6 GB) to the RAM disk /dev/shm (once per boot; one-time
-# setup: scripts/webshop_setup.sh), starts the WebShop server in its own env, then trains with src/tunix_run.py and
-# configs/webshop.yaml. Settings, each also settable per worker as VAR_W<n> (e.g. SP_HER_W3=1) to run different arms
-# on the hosts of one slice:
-#   self-play: SP_SEED=0 SP_ITERATIONS=150 SP_GOAL_SOURCE=selfplay|human SP_EXPLORE=64 SP_GOALS=16 SP_GROUP=8
-#     SP_MAX_ATTRS=2 SP_NOVELTY_HINT=1 SP_ALPHA=0 SP_ACHIEVABILITY=0 SP_ACHIEVABILITY_WINDOW=32 SP_HER=0
-#     SP_HER_MAX_MEAN=0.8 SP_HER_COEF=0.5 SP_IMITATION=0 SP_MAX_TURNS=20 SP_TURN_TOKENS=4096 SP_PAGE_CHARS=20000
-#     SP_MINIBATCHES=4 SP_CONCURRENCY=48 SP_EVAL_EVERY=5 SP_EVAL_GOALS=200 SP_TEST_GOALS=500 SP_PRODUCT_GOALS=200
-#   training: MODEL=Qwen/Qwen3-1.7B (a Qwen3 chat model: thinking, tool calls) LR=3.2e-5 LR_END=LR/10 WARMUP=5
+# Each host has a ROLE. A judge host serves JUDGE_MODEL with scripts/judge_server.sh. A trainer host copies WebShop's
+# code, data and index (8.6 GB) to the RAM disk /dev/shm (once per boot; one-time setup: scripts/webshop_setup.sh),
+# starts the WebShop server in its own env, then trains with src/tunix_run.py and configs/webshop.yaml, calling the
+# judge hosts listed in JUDGE_WORKERS (worker numbers of the same slice). Settings, each also settable per worker as
+# VAR_W<n> (e.g. ROLE_W2=judge) to run different roles and arms on the hosts of one slice:
+#   roles: ROLE=train|judge (required) JUDGE_WORKERS=<n,n,...> JUDGE_MODEL=Qwen/Qwen3-4B
+#   described goals: SP_SEED=0 SP_ITERATIONS=150 SP_GOALS=16 SP_GROUP=8 SP_GOAL_DELETION=none|zero_variance (required)
+#     SP_JUDGE_SEES_SOURCE=0|1 (required) SP_JUDGE_TOKENS=4096 SP_MAX_TURNS=20 SP_TURN_TOKENS=4096 SP_PAGE_CHARS=20000
+#     SP_MINIBATCHES=4 SP_CONCURRENCY=48 SP_EVAL_EVERY=5 SP_EVAL_GOALS=200 SP_TEST_GOALS=500
+#   training: MODEL=Qwen/Qwen3-1.7B (a Qwen3 chat model: thinking, tool calls) LR=3e-5 LR_END=LR/10 WARMUP=5
 #     VLLM_HBM=0.35 MAX_PROMPT=1024 MAX_TOKENS=15360; anything else is a Tunix key=value override of the config
 # Recipe: LoRA rank 32 on every linear layer, merged into the weights synced to vLLM; LR with cosine decay over the
 # run's updates (SP_MINIBATCHES per iteration); Dr. GRPO with TIS and sequence packing (configs/webshop.yaml).
 # Evaluation samples with the model's recommended settings (its generation_config.json), training at temperature 1.
 # LoRA because one host fits 16k-token episodes only with LoRA (full fine-tuning in fp32: ~6k). Merging into vLLM's
 # bf16 weights rounds away part of each update (src/tunix_run.py logs lost_fraction); TIS corrects for the resulting
-# sampler-trainer mismatch. LR sweep (human-dev success after ~110-145 of 150 iterations, reference / plain
-# self-play): 4e-6 -/13%, 8e-6 26/21%, 1.6e-5 29/25%, 3.2e-5 33/31%; the base model scores 10-17%.
-# Per-host outputs: $LOG_ROOT/<run>/<worker>/ (metrics.jsonl, samples/, trainer_settings.txt), WebShop server log
-# webshop-<worker>.log; tensorboard and checkpoints under $CKPT_ROOT/webshop/<run>/<worker>.
+# sampler-trainer mismatch. LR: the highest of exp1's sweep (4e-6 to 3.2e-5) did best
+# (experiments/exp1_webshop_selfplay/report.pdf).
+# Per-trainer outputs: $LOG_ROOT/<run>/<worker>/ (metrics.jsonl, archive.jsonl, samples/, trainer_settings.txt),
+# WebShop server log webshop-<worker>.log; tensorboard and checkpoints under $CKPT_ROOT/webshop/<run>/<worker>.
 set -euo pipefail
 source "$REPO/scripts/single_host_env.sh"
 
@@ -29,6 +31,15 @@ pick() {  # per-worker override VAR_W<id>, else VAR, else default
   local v="${1}_W${WORKER_ID}"
   if [ -n "${!v:-}" ]; then echo "${!v}"; elif [ -n "${!1:-}" ]; then echo "${!1}"; else echo "$2"; fi
 }
+JUDGE_PORT=8000
+case $(pick ROLE "") in
+  judge) exec bash "$REPO/scripts/judge_server.sh" "$(pick JUDGE_MODEL Qwen/Qwen3-4B)" "$JUDGE_PORT" "$RUN_NAME" ;;
+  train) ;;
+  *) echo "ROLE must be train or judge" >&2; exit 1 ;;
+esac
+# Hosts of a slice reach each other by hostname, which differs only in the worker number (t1v-n-<id>-w-<n>).
+JUDGE_URLS=$(for n in $(pick JUDGE_WORKERS "" | tr , ' '); do echo "http://${HOSTNAME%-w-*}-w-$n:$JUDGE_PORT"; done | paste -sd, -)
+if [ -z "$JUDGE_URLS" ]; then echo "set JUDGE_WORKERS for worker $WORKER_ID" >&2; exit 1; fi
 # Refuse a used run name before anything (staging, the server log) is written.
 if [ -e "$LOG_ROOT/$RUN_NAME/$WORKER/samples" ]; then echo "$RUN_NAME/$WORKER already holds a run" >&2; exit 1; fi
 # An episode is one sequence: the first prompt (system prompt with the tools, instruction, start page; ~500 tokens),
@@ -44,7 +55,7 @@ MINIBATCHES=$(pick SP_MINIBATCHES 4)
 CONCURRENCY=$(pick SP_CONCURRENCY 48)
 GROUP=$(pick SP_GROUP 8)
 MODEL=$(pick MODEL Qwen/Qwen3-1.7B)
-LR=$(pick LR 3.2e-5)
+LR=$(pick LR 3e-5)
 LR_END=$(pick LR_END "$(awk "BEGIN {print $LR / 10}")")
 WARMUP=$(pick WARMUP 5)
 VLLM_HBM=$(pick VLLM_HBM 0.35)
@@ -81,17 +92,15 @@ until grep -q READY "$SERVER_LOG"; do
   sleep 5
 done
 
-export WEBSHOP_ARGS="--run-dir $LOG_ROOT/$RUN_NAME/$WORKER --seed $SEED --goal-source $(pick SP_GOAL_SOURCE selfplay)
-  --minibatches $MINIBATCHES --explore-episodes $(pick SP_EXPLORE 64) --goals-per-iteration $(pick SP_GOALS 16)
-  --max-goal-attributes $(pick SP_MAX_ATTRS 2) --novelty-hint $(pick SP_NOVELTY_HINT 1) --skew-alpha $(pick SP_ALPHA 0)
-  --achievability $(pick SP_ACHIEVABILITY 0) --achievability-window $(pick SP_ACHIEVABILITY_WINDOW 32)
-  --her $(pick SP_HER 0) --her-max-group-mean $(pick SP_HER_MAX_MEAN 0.8) --her-coef $(pick SP_HER_COEF 0.5)
-  --imitation-coef $(pick SP_IMITATION 0) --max-turns $(pick SP_MAX_TURNS 20)
-  --max-turn-tokens $(pick SP_TURN_TOKENS 4096) --max-page-chars $(pick SP_PAGE_CHARS 20000)
-  --eval-every $(pick SP_EVAL_EVERY 5) --eval-goals $(pick SP_EVAL_GOALS 200) --test-goals $(pick SP_TEST_GOALS 500)
-  --random-product-goals $(pick SP_PRODUCT_GOALS 200)"
+# The settings that define an arm have no default: a missing one fails in the learner's argument parsing.
+export WEBSHOP_ARGS="--run-dir $LOG_ROOT/$RUN_NAME/$WORKER --seed $SEED --minibatches $MINIBATCHES
+  --goals-per-iteration $(pick SP_GOALS 16) --goal-deletion $(pick SP_GOAL_DELETION "")
+  --judge-sees-source $(pick SP_JUDGE_SEES_SOURCE "") --judge-urls $JUDGE_URLS --judge-max-tokens $(pick SP_JUDGE_TOKENS 4096)
+  --max-turns $(pick SP_MAX_TURNS 20) --max-turn-tokens $(pick SP_TURN_TOKENS 4096)
+  --max-page-chars $(pick SP_PAGE_CHARS 20000) --eval-every $(pick SP_EVAL_EVERY 5) --eval-goals $(pick SP_EVAL_GOALS 200)
+  --test-goals $(pick SP_TEST_GOALS 500)"
 echo "worker=$WORKER webshop args: $WEBSHOP_ARGS"
-# The trainer's settings next to the self-play flags (args.json), so every run records all of them.
+# The trainer's settings next to the learner's flags (args.json), so every run records all of them.
 mkdir -p "$LOG_ROOT/$RUN_NAME/$WORKER"
 echo "MODEL=$MODEL LR=$LR LR_END=$LR_END WARMUP=$WARMUP VLLM_HBM=$VLLM_HBM MAX_PROMPT=$MAX_PROMPT" \
   "MAX_TOKENS=$MAX_TOKENS ITERATIONS=$ITERATIONS MINIBATCHES=$MINIBATCHES GROUP=$GROUP CONCURRENCY=$CONCURRENCY" \

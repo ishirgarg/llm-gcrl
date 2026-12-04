@@ -1,6 +1,7 @@
 # Experiment 2: goal-conditioned RL with LLM-described goals (spec)
 
-Status: spec, not implemented. Written 4 Dec 2026.
+Status: implemented 4 Dec 2026 (src/described_goals.py, src/webshop_tunix.py, scripts/judge_server.sh); see Section 10
+for where the implementation differs from this spec.
 
 ## 1. Question
 
@@ -335,3 +336,28 @@ Per iteration, in `metrics.jsonl`:
 4. **The judge in A2/B2 may compare the two trajectories literally** (same steps vs same outcome). The prompt says
    to judge the task, not the similarity, but the dumps should be checked early.
 5. **Throughput** of 3 replicas per run is untested. Measure it in the first iterations.
+
+## 10. Implementation notes
+
+Where the code differs from the sections above:
+
+- **Prompt budget:** no `--judge-prompt-budget` flag. The learner reads the served model's `max_model_len` from
+  `/v1/models` and subtracts `--judge-max-tokens` (40,960 − 4,096 = 36,864).
+- **Judge addresses:** `JUDGE_WORKERS_W<n>=2,3,4` (worker numbers of the same slice) instead of `JUDGE_URLS_W<n>`;
+  the URLs are derived from the trainer's hostname. Port 8000.
+- **Fewer than 4 rows:** the iteration is logged with `learn/skipped_update = 1` and the next iteration runs in its
+  place, so every run still makes 600 updates; iteration numbers then run past 149 by the number of skips. Ten
+  skipped iterations in a row stop the run.
+- **Too-long goals:** a described goal whose policy prompt (system prompt, tools, goal, start page) would exceed the
+  policy's 1,024-token prompt limit is not added, and is counted in `describe/too_long`.
+- **Done page:** WebShop's whole `#stats` block is removed: the score, a constant MTurk line, and a hidden
+  (`display:none`) record of the purchased product and of the server's own random goal. WebShop's text rendering
+  keeps hidden elements, so without this the describer and judge would have seen product metadata.
+- **TIS statistics:** Tunix's built-in TIS (same formula as exp1's) replaces exp1's custom one, so the TIS
+  statistics are in TensorBoard (`sampler_is/*`, `sampler_trainer/*`) instead of `train/` in `metrics.jsonl`.
+- **Metrics:** `judge/success_rate` is `practice/success`. `describe/prompt_cut_rate` and `describe/too_long` are
+  added. `judge/time` and `describe/time` are the seconds the iteration waited for those calls after its last
+  rollout ended.
+- **Archive files:** `archive.jsonl` (every goal, without its source record, rewritten each iteration) and
+  `archive_sources.jsonl.gz` (each goal's rendered source trajectory, appended once when the goal is added).
+
