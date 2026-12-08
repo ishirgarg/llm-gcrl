@@ -1,0 +1,330 @@
+% Experiment 2 report. Build with `python make_report.py` (writes the figures and tables in build/, then runs pdflatex).
+\documentclass[10pt]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype,amsmath,amssymb,booktabs,graphicx,xcolor,caption,needspace}
+\usepackage[shortlabels]{enumitem}
+\usepackage[hidelinks]{hyperref}
+\captionsetup{font=small}
+\setlist{itemsep=1pt, topsep=3pt}
+\input{build/counts.tex}
+\newcommand{\pold}{\pi_{\mathrm{old}}}
+\newcommand{\clip}{\mathrm{clip}}
+\newenvironment{prompt}{\begin{quote}\small\ttfamily\raggedright}{\end{quote}}
+
+\title{Experiment 2: WebShop goal-conditioned RL with LLM-described goals\\(Qwen3-1.7B policy, frozen Qwen3-4B describer and judge)}
+\author{}
+\date{Runs of 4--7 December 2026. Generated from \texttt{data/} by \texttt{make\_report.py}.}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+\tableofcontents
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{What was run}
+
+\begin{itemize}
+\item \textbf{Task.} WebShop with the full catalogue (1.18M products). The agent is Qwen3-1.7B with thinking and native tool calls (\texttt{search}, \texttt{click}), trained with LoRA (rank 32) by Tunix's agentic GRPO learner on TPU v5e. Each run has 150 trained iterations (600 optimizer updates), one seed (0).
+\item \textbf{Training signal.} No human goals, no WebShop reward and no product metadata are used in training. The policy practises goals drawn from an archive that starts with one open goal. A frozen Qwen3-4B judges each attempt (reward 1 or 0) and describes what the attempt accomplished; the description becomes a new goal. Describer and judge see only the actions taken and the pages returned.
+\item \textbf{Runs.} A $2\times2$ design: goal deletion (none, or delete a goal the first time one of its practice groups has no reward variance) $\times$ whether the judge sees the trajectory the goal was described from (Table~\ref{tab:runs}).
+\item \textbf{Evaluation} (the only use of WebShop's goals and reward). Every 5 iterations: the 200 human dev goals. After training: the 500 human test goals.
+\item \textbf{Code.} Commit \texttt{d303ba4}; specification in \texttt{SPEC.md} (Section~10 there lists where the code differs from it). Each run used 4 hosts (16 chips): one trainer host and three hosts serving the describer and judge.
+\end{itemize}
+\numruns{} runs in total.
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Main results}
+
+Success means WebShop reward 1 (every constraint of the human goal met). All runs start from the same model, so the iteration-0 column differs only by evaluation sampling. \emph{peak}: the best of the run's dev evaluations. \emph{late}: mean of the dev evaluations at iteration 125 and later (6 per run; 7 for A1, whose last iteration was 154). \emph{Test}: one episode per goal after the last iteration. \emph{bought}: episodes that ended in a purchase. Numbers in percent except rewards.
+
+\begin{table}[htbp]
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{Evaluation on human goals.}
+\label{tab:results}
+\input{build/results.tex}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{build/legend.pdf}\\
+\includegraphics[width=0.495\textwidth]{build/main_human_success.pdf}\hfill
+\includegraphics[width=0.495\textwidth]{build/main_human_score.pdf}
+\caption{Dev evaluation over training (raw, one point every 5 iterations; 200 goals per point). The last point of each run is the evaluation after training.}
+\label{fig:main}
+\end{figure}
+
+\begin{table}[htbp]
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{The goal archive at the end of each run. \emph{added}: described goals (excluding the open goal). \emph{ever drawn}: described goals practised at least once. \emph{attempts judged YES}: over all practice attempts at described goals. \emph{distinct texts}: different goal strings among those added.}
+\label{tab:archive}
+\input{build/archive.tex}
+\end{table}
+
+\begin{table}[htbp]
+\centering\footnotesize
+\caption{Example described goals: two per run from the goals described at iterations 0, 75 and 149, drawn at random (fixed seed), verbatim.}
+\label{tab:examples}
+\input{build/examples.tex}
+\end{table}
+
+\clearpage
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Methods}
+
+\subsection{Environment and evaluation reward}
+WebShop (Yao et al., 2022) is a simulated store: a search page, result pages (10 products per page), product pages with option groups (e.g.\ size, color) and tabs (description, features, reviews, attributes), and \emph{buy now}. Clicking \emph{buy now} ends the episode with a purchase $p$ = (product, chosen options, price).
+
+\paragraph{Pages.} Pages are served as text, cut at 20,000 characters, followed by whether the page has a search box and the list of clickable elements. Two parts of WebShop's pages are removed:
+\begin{itemize}
+\item the instruction line (the agent's instruction is the learner's);
+\item the statistics block of the page after a purchase. It holds the purchase's score, a constant MTurk line, and a hidden (\texttt{display:none}) record of the purchased product and of the server's own random goal. WebShop's text rendering keeps hidden elements, so without this the record would reach the describer and judge.
+\end{itemize}
+An action is \texttt{search[query]} (only on a page with a search box) or \texttt{click[element]} (an element from the list). Invalid actions leave the page unchanged.
+
+\paragraph{Evaluation reward.} A human goal $g$ has a search query $q_g$, a product category and name, attributes $\mathcal{A}_g$, options $\mathcal{O}_g$ and a price ceiling $u_g$. Purchases are scored with WebShop's unmodified reward:
+\begin{equation}
+r(p, g) = r_{\mathrm{type}}(p, g)\cdot
+\frac{\sum_{a\in\mathcal{A}_g} \mathbb{1}[\mathrm{attr}(a, p)] + \sum_{o\in\mathcal{O}_g}\mathbb{1}[\mathrm{opt}(o, p)] + \mathbb{1}[\mathrm{price}(p)\le u_g]}{|\mathcal{A}_g| + |\mathcal{O}_g| + 1} \in [0, 1].
+\end{equation}
+\begin{itemize}
+\item $\mathrm{attr}(a, p)$: \texttt{fuzz.token\_set\_ratio} $>85$ with one of the product's attributes, else $a$ is a substring of the product's title, bullet points or description.
+\item $\mathrm{opt}(o, p)$: \texttt{token\_set\_ratio} $>85$ with one of the chosen options (colors normalized).
+\item $r_{\mathrm{type}}$ compares product types. Let $s$ be the fraction of the goal product name's nouns (spaCy) found in the purchased product's name. Then
+\[
+r_{\mathrm{type}} = \begin{cases}
+0 & s = 0,\\
+0.1 & 0 < s < 0.1,\\
+0.5 & s \ge 0.1 \text{ and not}\,(q_p = q_g \text{ or } |\mathrm{cat}_p\cap \mathrm{cat}_g| \ge 2 \text{ or } s > 0.2),\\
+1 & \text{otherwise},
+\end{cases}
+\]
+where $\mathrm{cat}$ are the levels of the product category path.
+\end{itemize}
+\textbf{Success} means $r = 1$. An episode without a purchase scores 0. WebShop seed 0 fixes product prices and human goals' ceilings for every run.
+
+\paragraph{Human goals.} WebShop's human-written instructions, in its fixed shuffle: test 0--499, dev 500--1499. Evaluation uses dev 500--699 and test 0--499, with the human instruction as the goal. Training never uses product identities, so no products are held out.
+
+\subsection{Agent}\label{sec:agent}
+\paragraph{Model and prompt.} Qwen3-1.7B with thinking on. The system prompt, followed by the tool schemas as Qwen3's chat template lists them, is:
+\begin{prompt}
+You are an agent on a shopping website. You act on your own: there is no user to talk to. Each turn, think, then call exactly one tool.
+\end{prompt}
+The tools are \texttt{search(query)}, described as \emph{Submit text to the page's search box. Only possible when the page has one.} (argument: \emph{The text to submit.}), and \texttt{click(element)}, described as \emph{Click one of the page's clickable elements, copied exactly from the page's list.} (argument: \emph{The element's text, copied exactly from the page's list.}). The prompt does not say that buying ends the episode. The first user message is the goal, a blank line, and the start page. Each later turn's tool response is the new page.
+
+\paragraph{Turns.} Each turn the model writes \texttt{<think>}\dots\texttt{</think>}, then a Hermes-style \texttt{<tool\_call>} (Qwen3's native format). Tool calls are read only after \texttt{</think>}. A turn is invalid if it has no call, several calls, or a call the page rejects. The page then stays the same, and the agent gets one of these messages, followed by the page's search box and clickable elements again:
+\begin{itemize}
+\item \emph{No tool call. Call exactly one tool: search or click.}
+\item \emph{Several tool calls: call exactly one tool per turn. Nothing was done.}
+\item \emph{Invalid call: nothing happened. Search only on a page with a search box; click only an element copied exactly from the page's list.}
+\end{itemize}
+
+\paragraph{Episode as one sequence.} The conversation is append-only (Tunix \texttt{ToolAgent}, Qwen chat parser). An episode is therefore one token sequence: the first prompt (system prompt, tools, goal, start page; at most 1,024 tokens), then every turn's response and tool output.
+\begin{itemize}
+\item Only response tokens are trained (an assistant-token mask $m_t$).
+\item Two fixes to Tunix's Qwen parser: tool-call tags are not stripped from message text, and a response cut off at the per-turn cap gets the \texttt{<|im\_end|>} the next prompt closes it with (untrained).
+\item Each turn's prompt is the chat rendered as text and tokenized by vLLM. When a sampled response is not the tokenizer's canonical tokenization, the next turns see it re-tokenized (\texttt{practice/retokenized} counts these episodes).
+\end{itemize}
+
+\paragraph{Limits.} 4,096 generated tokens per turn, 20 turns per episode, and 16,384 tokens per episode (1,024 prompt + 15,360). An episode ends with a purchase, at the turn limit or at the token budget. There is no forced purchase.
+
+\paragraph{Sampling.} vLLM (tpu-inference) runs colocated on the trainer's 4 chips (35\% of HBM, at most 48 concurrent episodes, prefix caching off).
+\begin{itemize}
+\item Training rollouts sample the full distribution: temperature 1, top-$p$ 1, top-$k$ off.
+\item Evaluation uses the model's recommended settings from its \texttt{generation\_config.json}: temperature 0.6, top-$p$ 0.95, top-$k$ 20.
+\end{itemize}
+
+\subsection{Iteration}\label{sec:iteration}
+Each trained iteration is one Tunix step:
+\begin{enumerate}[1.]
+\item \textbf{Evaluate} when the iteration number is a multiple of 5: one episode per human dev goal. After the last iteration, the dev goals and the 500 test goals.
+\item \textbf{Draw} 16 goals from the live archive, uniformly with replacement.
+\item \textbf{Practise}: 8 episodes per goal (128 episodes, groups of $G = 8$), from WebShop's start page, with the goal text as the instruction. As each episode ends, while the others still run, two calls start for it: the judge (Section~\ref{sec:judge}) and the describer (Section~\ref{sec:describer}).
+\item \textbf{Score}: each episode's reward is the judge's verdict, 1 or 0. Every practice episode is described, whatever its goal and verdict.
+\item \textbf{Learn}: the Dr.\ GRPO rows of every group with reward variance (Section~\ref{sec:loss}) are shuffled and split into 4 equal minibatches, one optimizer update each. Then the merged weights are synced to vLLM.
+\item \textbf{Delete} (B runs): each goal whose practice group had no reward variance, except the open goal. A goal drawn twice in one iteration is decided per group; either group can delete it.
+\item \textbf{Add} the described goals to the archive. They can be drawn from the next iteration on.
+\end{enumerate}
+An iteration with fewer than 4 training rows is logged and not trained, and the next iteration runs in its place, so every run makes 600 updates. Iteration numbers then run past 149 by the number of such iterations. Ten in a row would stop the run.
+
+\paragraph{Archive.} Each goal has an id, its text, the practice episode it was described from (its \emph{source}), the iteration it was added, attempt and success counts, and the iteration it was deleted. At iteration 0 the archive holds only the \emph{open goal}, which has no source and is never deleted:
+\begin{prompt}
+There is no specific task: do whatever you like.
+\end{prompt}
+At iteration 0 all 16 draws are this goal. Later it is one entry among all live goals. Identical texts are separate entries.
+
+\subsection{Records: what the describer and judge see}
+A record is rendered from the episode's actions and the environment's responses:
+\begin{prompt}
+Initial observation:\\
+<start page>\\[0.5em]
+Step 1\\
+Action: search(query="...")\\
+Observation:\\
+<page>\\[0.5em]
+Step 2\\
+Action: click(element="...")\\
+Observation:\\
+<page>\\
+\dots\\[0.5em]
+The episode ended after step N.
+\end{prompt}
+\begin{itemize}
+\item The goal the policy was given is not in the record, and neither is the policy's reasoning: actions are the tool calls parsed after \texttt{</think>}.
+\item A turn with no call or several calls is shown as \texttt{Action: none (no valid tool call)} or \texttt{Action: several tool calls}; its observation is the error message above. A single malformed call is shown as made.
+\item Observations are exactly the text the environment returned, including the page after a purchase (without its statistics block).
+\item The last line does not say why the episode ended (purchase, turn limit or token budget).
+\end{itemize}
+
+\paragraph{Prompt budget.} Describer and judge prompts must fit $40{,}960 - 4{,}096 = 36{,}864$ tokens (the served model's context minus the output cap). If a prompt does not fit, whole steps are dropped from the start of the longest record that still has steps, keeping the initial observation and the end, and \texttt{[$k$ earlier steps omitted]} is inserted.
+
+\subsection{Describer}\label{sec:describer}
+The describer gets one record (the practice episode's) in this prompt (Qwen3-4B chat template, thinking on):
+\begin{prompt}
+Below is a record of an agent acting in an environment: the observations it received and the actions it took.\\[0.5em]
+Write the task this agent accomplished, as an instruction that could have been given to it before it started. Another agent starting from the same initial observation will be given your instruction, and its attempt will be checked against it. Describe the end result the agent reached, not the steps it took to get there. Do not refer to this record (for example "the item it clicked"): the instruction must make sense on its own.\\[0.5em]
+Record:\\
+<record>\\[0.5em]
+Give the instruction between <goal> and </goal>.
+\end{prompt}
+\begin{itemize}
+\item \textbf{Parsing.} The goal is the text inside the last \texttt{<goal>}\dots\texttt{</goal>} after \texttt{</think>}, stripped.
+\item \textbf{Failures.} No goal is added if there is no such text, it is empty, or the output reached the 4,096-token cap. There is no retry.
+\item \textbf{Length filter.} A goal is not added if the policy's first prompt with it (system prompt, tools, goal, start page) would exceed 1,024 tokens.
+\end{itemize}
+
+\subsection{Judge}\label{sec:judge}
+The judge gets the goal text and the attempt's record:
+\begin{prompt}
+Below are a task and a record of an agent's attempt at it in an environment: the observations it received and the actions it took.\\[0.5em]
+Decide whether the task was accomplished by the end of the attempt. Judge only from what the record shows.\\[0.5em]
+Task: <goal>\\[0.5em]
+Attempt:\\
+<record>\\[0.5em]
+Answer <verdict>YES</verdict> or <verdict>NO</verdict>.
+\end{prompt}
+In A2 and B2, the goal's source record is inserted before \emph{Attempt:}, unless the goal is the open goal:
+\begin{prompt}
+For reference, here is a record of another attempt that accomplished this task:\\
+<source record>
+\end{prompt}
+\begin{itemize}
+\item \textbf{Parsing.} The verdict is the last \texttt{<verdict>} after \texttt{</think>}: YES gives reward 1, NO gives 0.
+\item \textbf{Failures.} No verdict, or an output that reached the 4,096-token cap, gives reward 0. There is no retry.
+\end{itemize}
+
+\subsection{Describer and judge serving}
+Both roles are the same frozen Qwen3-4B (thinking on), served by vLLM (tpu-inference) on hosts of the same slice:
+\begin{itemize}
+\item \textbf{Server.} One host (4 chips, tensor parallel 4) per replica, 40,960-token context (the model's native length, no RoPE scaling), 90\% of HBM, at most 64 concurrent sequences, prefix caching off, seed 0.
+\item \textbf{Replicas.} Three per run, used only by that run.
+\item \textbf{Sampling.} The model's recommended settings: temperature 0.6, top-$p$ 0.95, top-$k$ 20; at most 4,096 generated tokens; one sample per call.
+\item \textbf{Client.} Asynchronous calls to vLLM's completions endpoint, each sent to the replica with the fewest calls in flight. A failed call is retried 3 times, each after 30\,s on a replica that has not failed it; then the run stops, so a missing judgment is never taken as 0. Each call times out after 30 minutes. Before iteration 0, the learner waits until every replica serves the model.
+\end{itemize}
+
+\subsection{Policy optimization}\label{sec:loss}
+\paragraph{Policies.} $\mu$ is vLLM's sampling policy. $\pold$ is the trainer's policy at the start of the iteration (Tunix's anchor), and $\pi_\theta$ the policy being updated. The rollout log-probs $\log\mu$ come from vLLM; $\log\pold$ is recomputed by the trainer on the packed rows before the first update.
+
+\paragraph{Advantages (Dr.\ GRPO).} For a practice group with judge rewards $r_1, \dots, r_G \in \{0, 1\}$:
+\[
+A_i = r_i - \tfrac{1}{G}\textstyle\sum_j r_j,
+\]
+with no standard-deviation normalization. A group whose rewards are all equal gives no rows.
+
+\paragraph{Per-token loss.} For token $t$ of a row with advantage $A$:
+\begin{align}
+\rho_t &= \exp\!\big(\clip(\log\pi_\theta(y_t) - \log\pold(y_t), -20, 20)\big), \\
+w_t &= \min\!\big(\exp(\clip(\log\pold(y_t) - \log\mu(y_t), -20, 20)),\ C\big) \quad\text{(TIS)}, \\
+\ell_t &= w_t\cdot\max\!\big(-A\rho_t,\ -A\,\clip(\rho_t, 1-\epsilon, 1+\epsilon_h)\big),
+\end{align}
+with $C = 2$, $\epsilon = 0.2$ and $\epsilon_h = 0.28$ (clip-higher); there is no dual clip. $w_t$ is a constant (no gradient) that corrects for the sampler--trainer mismatch (vLLM numerics, bf16 weight sync). It is Tunix's built-in TIS.
+
+\paragraph{Aggregation} (Tunix \texttt{sequence-mean-token-scale}, Dr.\ GRPO's constant normalizer):
+\begin{equation}\label{eq:loss}
+\mathcal{L}(\theta) = \frac{1}{B}\sum_{i=1}^{B}\frac{1}{L_{\max}}\sum_t m_{i,t}\,\ell_{i,t},\qquad L_{\max} = 15{,}360,
+\end{equation}
+where $B$ is the number of rows in the minibatch. There is no KL term ($\beta_{\mathrm{KL}} = 0$) and no entropy bonus.
+
+\paragraph{Packing.} Rows are packed into sequences of 16,384 tokens (at most 32 rows each) with segment-aware attention and positions. Eq.~\ref{eq:loss} is applied per segment, so packing does not change the loss. Log-probs are computed in 1,024-token chunks.
+
+\paragraph{Optimizer.} AdamW with $\beta_1 = 0.9$, $\beta_2 = 0.99$ and weight decay 0.1; global-norm gradient clipping at 1.0. Learning rate: linear warmup from 0 to $3\times10^{-5}$ over 5 updates, then cosine decay to $3\times10^{-6}$ at update 600.
+
+\paragraph{LoRA and weight sync.}\label{sec:lora} LoRA with rank $r = 32$ and $\alpha = 64$ on the q, k, v, o, gate, up and down projections of every layer; the base weights $W$ are frozen. After each iteration's updates, vLLM receives, for every adapted matrix,
+\[
+W' = \mathrm{bf16}\big(W + \Delta\big),\qquad \Delta = \tfrac{\alpha}{r}AB.
+\]
+Each sync logs $\|\Delta\|_F$ (\texttt{lora/update\_norm}) and the fraction of the update lost to rounding, $\|W' - W - \Delta\|_F/\|\Delta\|_F$ (\texttt{lora/lost\_fraction}).
+
+\subsection{Runs}
+\begin{table}[htbp]
+\centering\small
+\caption{The runs. A1 and B1 ran on slice \texttt{ishir-v5e32b} (log directory \texttt{ws-dg-b}), A2 and B2 on \texttt{ishir-v5e32c} (\texttt{ws-dg-c}). \emph{Iterations}: practice iterations run; \emph{Not trained}: iterations with fewer than 4 rows (Section~\ref{sec:iteration}).}
+\label{tab:runs}
+\begin{tabular}{lll}
+\toprule
+& Judge without source & Judge with source \\
+\midrule
+No deletion & A1 & A2 \\
+Delete on zero variance & B1 & B2 \\
+\bottomrule
+\end{tabular}
+\par\medskip
+\input{build/runs.tex}
+\end{table}
+
+Run records (\texttt{data/*.json.gz}) hold, per run:
+\begin{itemize}
+\item \texttt{args.json} and the trainer settings;
+\item every line of \texttt{metrics.jsonl};
+\item the Tunix tensorboard scalars;
+\item the LoRA sync log;
+\item per-minute TPU memory and duty cycle of the trainer host and of the run's three judge hosts;
+\item the final archive: every goal's text, iteration added, attempts, successes and deletion.
+\end{itemize}
+
+\subsection{Hyperparameters shared by all runs}
+\begin{table}[htbp]
+\centering\footnotesize
+\begin{tabular}{ll@{\hspace{1em}}ll}
+\toprule
+Policy & Qwen3-1.7B, thinking on & Trained iterations / updates & 150 / 600 (4 per iteration) \\
+LoRA & $r = 32$, $\alpha = 64$, all linear layers & Learning rate & $3\times10^{-5}$, warmup 5, cosine to $3\times10^{-6}$ \\
+Optimizer & AdamW (0.9, 0.99), wd 0.1 & Gradient clip & global norm 1.0 \\
+Loss & Eq.~\ref{eq:loss}, $L_{\max} = 15{,}360$ & PPO clip & $\epsilon = 0.2$, $\epsilon_h = 0.28$ \\
+TIS cap $C$ & 2 & KL / entropy terms & none \\
+Advantage & Dr.\ GRPO, group size 8 & Practice goals / iteration & 16 (128 episodes) \\
+Goal sampling & uniform over live goals & Training sampling & $T = 1$, top-$p$ 1, top-$k$ off \\
+Evaluation sampling & $T = 0.6$, top-$p$ 0.95, top-$k$ 20 & Evaluation & every 5 iterations, 200 dev goals \\
+Episode budget & 16,384 tokens (1,024 prompt) & Per-turn cap & 4,096 tokens \\
+Turns & 20 & Page text & 20,000 characters \\
+Packing & 16,384-token rows, $\le 32$ segments & Policy vLLM & colocated, 35\% HBM, 48 concurrent \\
+Describer / judge & Qwen3-4B, frozen, thinking on & Its sampling & $T = 0.6$, top-$p$ 0.95, top-$k$ 20 \\
+Its output cap & 4,096 tokens & Its prompt budget & 36,864 tokens \\
+Its replicas & 3 hosts per run & Seed & 0 (learner, vLLMs, WebShop) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\clearpage
+% ---------------------------------------------------------------------------------------------------------------------
+\section{All training metrics}
+Every metric the runs recorded, one plot each (\nummetrics{} plots), with the four runs in each. Titles give a descriptive name, the raw key in brackets, and the smoothing. Series recorded every iteration or update are smoothed with a trailing moving average (5 iterations, or 20 updates = 5 iterations); evaluation series are raw. The $x$ axis of per-iteration metrics counts every iteration, including untrained ones; Tunix's per-step and per-update scalars count trained iterations and updates only. Final test metrics, recorded once per run, are in Table~\ref{tab:test}.
+
+\begin{center}\includegraphics[width=\textwidth]{build/legend.pdf}\end{center}
+
+\subsection*{Metric glossary}
+\input{build/glossary.tex}
+
+\paragraph{Test evaluation} (once, after training). \texttt{eval/test\_human\_*}: success, score, purchase\_rate, truncated, turn\_limit and response\_cut, as for the dev goals, on the 500 human test goals.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Final test evaluation, every recorded metric (percent; reward as a fraction). \emph{budget}: episodes stopped by the token budget; \emph{turn limit}: episodes that reached 20 turns without buying; \emph{cut}: responses cut at the per-turn cap.}
+\label{tab:test}
+\input{build/test.tex}
+\end{table}
+
+\clearpage
+{\setlength{\parindent}{0pt}\input{build/plots.tex}}
+
+\end{document}
